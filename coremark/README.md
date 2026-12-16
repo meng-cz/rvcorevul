@@ -1,0 +1,47 @@
+# RV64IM 裸机 CoreMark
+
+本目录保留 EEMBC CoreMark 的五个 C 源文件、`coremark.h` 和构建本镜像所需的 RV64IM 裸机移植文件。CoreMark 源文件沿用原版权头，许可声明完整保留。 [LICENSE.md](LICENSE.md)
+
+在仓库根目录运行 `make test-coremark`。该命令使用 `riscv64-unknown-elf-` 工具链构建平坦镜像，用 Python 3 检查 ELF 指令集，再用新版 VUL 生成和运行仿真器。切换工具链时使用 `-B` 重建镜像，例如 `make -B test-coremark CROSS=riscv64-linux-gnu-`。
+
+```sh
+make coremark-bin
+make test-coremark
+make test-coremark COREMARK_TOP=src/core/CoreStatic.vul
+make test-coremark COREMARK_BIN=/path/to/coremark.bin
+```
+
+镜像位于 `coremark/build/coremark.bin`，仿真器位于 `build/sim/coremark/test`。仿真默认使用动态分支预测并以 `-O3` 构建，可通过命令行的 `CXXFLAGS` 覆盖。直接运行仿真器时，通过 `COREMARK_BIN` 指定平坦镜像。传入自备镜像时可复用相同的加载和完成协议。
+
+默认镜像使用 2,000 字节静态工作区、performance seeds 和 10 轮迭代，入口地址为 0。驱动将镜像加载到 128 KiB 指令和数据空间，在收到对 `0x10000000` 的完整 64 位完成码写入后输出 `COREMARK_SIM_RESULT`，包含模拟周期、退休数、CPI、分支预测统计和宿主仿真吞吐量。该镜像使用合成计时器，输出用于模拟器性能测量。
+
+## 两级缓存仿真
+
+```sh
+make test-cache
+make test-coremark-cache
+make test-coremark-cache L1I_SETS=4 L1D_SETS=4 L2_SETS=16 L2_MEM_BEAT_BYTES=8
+make coremark-cache-sweep
+```
+
+带缓存的顶层连接只读 L1I、写回并写缺失分配的 L1D 和 L2，以及对主存时序建模的 Mem。所有行均为 64 B，L1 四路，L2 八路，组内优先填空路，组满后按路轮转替换。L2 分别接收 I 和 D 请求，轮转调度并串行处理整行事务。指令区由软件保持只读。MMIO 完成访问绕过缓存，周期在收到完成码时结算，尚驻留在缓存中的脏行可随之后的正常驱逐写回。
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `L1I_SETS` / `L1D_SETS` / `L2_SETS` | 32 / 16 / 64 | 组数，取正的 2 次幂 |
+| `L1_L2_BEAT_BYTES` / `L2_MEM_BEAT_BYTES` | 16 / 16 | 两段链路的每拍字节数，可取 8、16、32 或 64 |
+| `L1_LOOKUP_CYCLES` / `L2_LOOKUP_CYCLES` | 1 / 4 | 接收并开始处理请求后的查找周期 |
+| `REQUEST_CYCLES` / `REFILL_CYCLES` | 1 / 1 | 向下一级首发请求的延迟，以及接收最后一拍后的回填或提交延迟 |
+| `MEM_ACCESS_CYCLES` | 20 | Mem 接收请求后到允许数据传输的访问周期 |
+
+延迟参数取正整数。缓存层间一次成功握手传一拍数据。仲裁、响应和背压按实际发生的周期计入。Mem 的后备读写端口每次访问一行，镜像和数据由仿真驱动持有。每组配置使用独立的 `build/sim/coremark-cache/` 子目录。输出中的 `CACHE_STATS` 记录各级命中、缺失、回填、写回及收发拍数，`CACHE_MEM` 单列 Mem 读写和传输拍数。
+
+以下为默认 10 轮镜像的实测结果。各组均退休 3,681,166 条指令并收到相同完成码。无缓存基线的内存服务始终就绪，表中周期反映缓存模型加入的等待及不同参数的影响。
+
+| 配置 | 模拟周期 | L1I 缺失 | L1D 缺失 | L2 缺失 | Mem 读拍数 |
+|---|---:|---:|---:|---:|---:|
+| 无缓存 | 8,970,967 | — | — | — | — |
+| 默认缓存 | 17,359,068 | 126 | 49 | 174 | 696 |
+| 小容量 4 / 4 / 16 组 | 17,501,709 | 8,428 | 1,963 | 638 | 2,376 |
+| 窄链路 8 / 8 B/拍 | 17,360,456 | 126 | 49 | 174 | 1,392 |
+| Mem 访问 40 拍 | 17,362,535 | 126 | 49 | 174 | 696 |

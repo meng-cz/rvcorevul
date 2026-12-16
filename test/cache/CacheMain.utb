@@ -1,0 +1,180 @@
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/cache/CacheHierarchy.vul");
+PROJECT("../../src");
+
+PARAMETER(L1I_SETS, 1);
+PARAMETER(L1D_SETS, 1);
+PARAMETER(L2_SETS, 1);
+PARAMETER(L1_L2_BEAT_BYTES, 16);
+PARAMETER(L2_MEM_BEAT_BYTES, 8);
+PARAMETER(L1_LOOKUP_CYCLES, 2);
+PARAMETER(L2_LOOKUP_CYCLES, 3);
+PARAMETER(REQUEST_CYCLES, 2);
+PARAMETER(REFILL_CYCLES, 2);
+PARAMETER(MEM_ACCESS_CYCLES, 4);
+
+GLOBAL() {
+    std::array<uint64_t, 512> memory{};
+    uint64_t cycle = 0;
+    uint64_t last_backing_read = 0;
+    uint64_t mmio_calls = 0;
+}
+
+REQUEST(fetch, ARG(uint64_t) addr, RESP(bool) done, RESP(uint32_t) inst);
+REQUEST(access, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+        ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata);
+QUERY(cache_stats, CacheHierarchyStats);
+
+SERVICE(backing_read, ARG(uint64_t) addr, RESP(CacheLine) line) {
+    if ((addr & 63U) != 0U || addr >= memory.size() * 8U) std::exit(1);
+    CacheLine data = 0;
+    for (uint32_t word = 0; word < 8U; ++word) {
+        data = data | (CacheLine(memory[addr / 8U + word]) << (word * 64U));
+    }
+    line = data;
+    last_backing_read = cycle;
+}
+
+SERVICE(backing_write, ARG(uint64_t) addr, ARG(CacheLine) line) {
+    if ((addr & 63U) != 0U || addr >= memory.size() * 8U) std::exit(1);
+    for (uint32_t word = 0; word < 8U; ++word) {
+        memory[addr / 8U + word] = (line >> (word * 64U)).to<uint64_t>();
+    }
+}
+
+SERVICE(mmio, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+        ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
+    if (addr != 0x10000000ULL || !write || wdata != 7U || wmask != 0xffU) std::exit(1);
+    ++mmio_calls;
+    rdata = 0;
+}
+
+SIMULATION() {
+    auto require = [&](bool condition, const char *message) {
+        if (!condition) {
+            std::fprintf(stderr, "Cache test failed at cycle %llu: %s\n",
+                         static_cast<unsigned long long>(cycle), message);
+            std::exit(1);
+        }
+    };
+    auto step = [&]() {
+        sim_nextcycle();
+        ++cycle;
+    };
+    auto reset = [&]() {
+        sim_reset();
+        cycle = 0;
+        last_backing_read = 0;
+    };
+    auto instruction_at = [&](uint64_t addr) {
+        return static_cast<uint32_t>(memory[addr / 8U] >> ((addr & 4U) * 8U));
+    };
+    auto read_instruction = [&](uint64_t addr) {
+        for (unsigned attempt = 0; attempt < 512U; ++attempt) {
+            bool done = false;
+            uint32_t inst = 0;
+            fetch(addr, done, inst);
+            step();
+            if (done) return inst;
+        }
+        require(false, "instruction fetch timed out");
+        return uint32_t(0);
+    };
+    auto data_access = [&](uint64_t addr, bool write = false, uint64_t value = 0,
+                           uint8_t mask = 0) {
+        for (unsigned attempt = 0; attempt < 512U; ++attempt) {
+            bool done = false;
+            uint64_t data = 0;
+            access(addr, write, value, mask, done, data);
+            step();
+            if (done) return data;
+        }
+        require(false, "data access timed out");
+        return uint64_t(0);
+    };
+
+    for (uint32_t word = 0; word < memory.size(); ++word) {
+        memory[word] = 0x9182736455463728ULL ^ (0x1000100010001ULL * word);
+    }
+    reset();
+    // Request at cycle 0, Mem backing read at 14, eight lower and four upper beats,
+    // refill at both levels, and completion sampled at cycle 31.
+    require(read_instruction(4) == instruction_at(4), "cold instruction data");
+    require(cycle == 32 && last_backing_read == 14, "cold request, transfer and refill latency");
+    CacheHierarchyStats cold = cache_stats();
+    require(cold.l1i.misses == 1 && cold.l1i.refills == 1 && cold.l1i.rx_beats == 4 &&
+            cold.l2.misses == 1 && cold.l2.refills == 1 && cold.l2.rx_beats == 8 &&
+            cold.l2.tx_beats == 4 && cold.mem.reads == 1 && cold.mem.read_beats == 8,
+            "cold transfer counters");
+    require(read_instruction(0) == instruction_at(0), "warm instruction data");
+    require(cycle == 36 && cache_stats().l1i.hits == 1 && cache_stats().mem.reads == 1,
+            "warm lookup latency");
+
+    bool done = false;
+    uint32_t inst = 0;
+    fetch(0x40, done, inst);
+    require(!done, "unexpected old fetch completion");
+    step();
+    require(read_instruction(0x84) == instruction_at(0x84), "redirect received stale instruction");
+
+    constexpr uint64_t address = 0x218;
+    uint64_t original = memory[address / 8U];
+    uint64_t expected = (original & ~0x00000000ff00ff00ULL) | 0x00000000cc00aa00ULL;
+    data_access(address, true, 0x00000000cc00aa00ULL, 0x0a);
+    require(data_access(address) == expected, "store-miss byte mask and load hit");
+    require(memory[address / 8U] == original, "dirty L1 store reached backing memory");
+    for (uint64_t addr = 0x240; addr <= 0x300; addr += 64) {
+        require(data_access(addr) == memory[addr / 8U], "load during L1 eviction");
+    }
+    require(cache_stats().l1d.writebacks == 1 && memory[address / 8U] == original,
+            "L1 dirty eviction did not terminate at L2");
+    for (uint64_t addr = 0x400; addr < 0x640; addr += 64) {
+        require(read_instruction(addr) == instruction_at(addr), "fetch during L2 eviction");
+    }
+    require(cache_stats().l2.writebacks == 1 && cache_stats().mem.writes == 1 &&
+            cache_stats().mem.write_beats == 8 && memory[address / 8U] == expected,
+            "L2 dirty eviction or lower write beat count");
+    require(data_access(address) == expected, "reload after both dirty evictions");
+
+    reset();
+    constexpr uint64_t writeback_miss = 0x680;
+    data_access(writeback_miss, true, 0x12345678ULL, 0xff);
+    for (uint64_t addr = 0x800; addr < 0xa40; addr += 64) {
+        require(read_instruction(addr) == instruction_at(addr), "clean L2 eviction");
+    }
+    CacheHierarchyStats before = cache_stats();
+    for (uint64_t addr = 0x6c0; addr <= 0x780; addr += 64) {
+        require(data_access(addr) == memory[addr / 8U], "load forcing writeback miss");
+    }
+    CacheHierarchyStats after = cache_stats();
+    require(after.l1d.writebacks == before.l1d.writebacks + 1 &&
+            after.l2.misses == before.l2.misses + 5 &&
+            after.mem.reads == before.mem.reads + 4, "L2 writeback miss reread a full incoming line");
+    require(data_access(writeback_miss) == 0x12345678ULL, "reload after L2 writeback allocation");
+
+    reset();
+    bool i_done = false;
+    bool d_done = false;
+    uint64_t data = 0;
+    for (unsigned attempt = 0; attempt < 128U && !(i_done && d_done); ++attempt) {
+        if (!i_done) fetch(0x40, i_done, inst);
+        if (!d_done) access(0x780, false, 0, 0, d_done, data);
+        step();
+    }
+    require(i_done && d_done && inst == instruction_at(0x40) && data == memory[0x780 / 8U],
+            "concurrent I/D requests starved or received the wrong line");
+
+    uint64_t reads = cache_stats().mem.reads;
+    uint64_t d_misses = cache_stats().l1d.misses;
+    data_access(0x10000000, true, 7, 0xff);
+    require(mmio_calls == 1 && cache_stats().mem.reads == reads &&
+            cache_stats().l1d.misses == d_misses, "MMIO was cached or repeated");
+    std::puts("Cache hierarchy passed latency, redirect, arbitration, refill and writeback tests");
+}

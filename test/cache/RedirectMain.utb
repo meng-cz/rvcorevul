@@ -1,0 +1,75 @@
+#include <cstdio>
+#include <cstdlib>
+
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/cache/CachedCore.vul");
+PROJECT("../../src");
+
+PARAMETER(L1I_SETS, 1);
+PARAMETER(L1D_SETS, 1);
+PARAMETER(L2_SETS, 1);
+PARAMETER(MEM_ACCESS_CYCLES, 4);
+
+GLOBAL() {
+    bool completed = false;
+    unsigned backing_reads = 0;
+}
+
+SERVICE(backing_read, ARG(uint64_t) addr, RESP(CacheLine) line) {
+    CacheLine data = 0;
+    if (addr == 0) {
+        data.at<31, 0>() = Int<32>(0x0400006fU);    // jal x0, 64
+        data.at<63, 32>() = Int<32>(0xffffffffU);   // wrong-path instruction
+    } else if (addr == 64) {
+        data.at<31, 0>() = Int<32>(0x00700093U);    // addi x1, x0, 7
+        data.at<63, 32>() = Int<32>(0x10000137U);   // lui x2, 0x10000
+        data.at<95, 64>() = Int<32>(0x00113023U);   // sd x1, 0(x2)
+        data.at<127, 96>() = Int<32>(0x0000006fU);  // jal x0, 0
+    } else {
+        std::fprintf(stderr, "Unexpected backing read at 0x%llx\n",
+                     static_cast<unsigned long long>(addr));
+        std::exit(1);
+    }
+    ++backing_reads;
+    line = data;
+}
+
+SERVICE(backing_write, ARG(uint64_t) addr, ARG(CacheLine) line) {
+    std::fprintf(stderr, "Unexpected backing write at 0x%llx\n",
+                 static_cast<unsigned long long>(addr));
+    std::exit(1);
+}
+
+SERVICE(mmio, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+        ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
+    if (!write || addr != 0x10000000 || wdata != 7U || wmask != 0xffU) std::exit(1);
+    completed = true;
+    rdata = 0;
+}
+
+QUERY(status, CoreStatus);
+QUERY(registers, CoreRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+QUERY(cache_stats, CacheHierarchyStats);
+
+SIMULATION() {
+    sim_reset();
+    for (unsigned cycle = 0; cycle < 256U && !completed; ++cycle) {
+        sim_nextcycle();
+        CoreStatus core = status();
+        if (core.error_pending) {
+            std::fprintf(stderr, "Cached core retired an error at PC 0x%llx\n",
+                         static_cast<unsigned long long>(core.error_pc));
+            std::exit(1);
+        }
+    }
+    if (!completed || backing_reads != 2U || registers()[1] != 7U ||
+        branch_stats().misprediction_count == 0U || cache_stats().l1d.misses != 0U) {
+        std::fprintf(stderr, "Cached core failed to redirect and complete through MMIO\n");
+        std::exit(1);
+    }
+    std::puts("Cached core passed pending IF redirect and MMIO completion test");
+}

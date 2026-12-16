@@ -1,0 +1,256 @@
+#pragma once
+
+#include "../header.uh"
+
+INTERFACE() {
+    PARAMETER(SETS, 64);
+    PARAMETER(UPPER_BEAT_BYTES, 16);
+    PARAMETER(LOWER_BEAT_BYTES, 16);
+    PARAMETER(LOOKUP_CYCLES, 4);
+    PARAMETER(REQUEST_CYCLES, 1);
+    PARAMETER(REFILL_CYCLES, 1);
+
+    SERVICE(accept_i, handshake=true, ARG(uint64_t) addr);
+    SERVICE(accept_d, handshake=true, ARG(uint64_t) addr, ARG(bool) writeback);
+    SERVICE(read_i_beat, handshake=true, RESP(Int<UPPER_BEAT_BYTES * 8>) beat);
+    SERVICE(read_d_beat, handshake=true, RESP(Int<UPPER_BEAT_BYTES * 8>) beat);
+    SERVICE(write_beat, handshake=true, ARG(Int<UPPER_BEAT_BYTES * 8>) beat);
+    SERVICE(write_ack, handshake=true);
+    REQUEST(lower_request, handshake=true, ARG(uint64_t) addr, ARG(bool) writeback);
+    REQUEST(lower_read, handshake=true, RESP(Int<LOWER_BEAT_BYTES * 8>) beat);
+    REQUEST(lower_write, handshake=true, ARG(Int<LOWER_BEAT_BYTES * 8>) beat);
+    REQUEST(lower_ack, handshake=true);
+    QUERY(stats, CacheStats);
+}
+
+STRUCT(L2Request) {
+    uint64_t address;
+    bool writeback;
+};
+
+REGISTER(pending, bool, dims=[2]);
+REGISTER(requests, L2Request, dims=[2]);
+REGISTER(preferred_port, uint32_t);
+REGISTER(active_port, uint32_t);
+REGISTER(active_request, L2Request);
+REGISTER(entries, CacheEntry, dims=[SETS * CACHE_L2_WAYS]);
+REGISTER(next_way, uint8_t, dims=[SETS]);
+REGISTER(phase, CachePhase);
+REGISTER(wait_cycles, uint32_t);
+REGISTER(slot, uint32_t);
+REGISTER(allocate, bool);
+REGISTER(buffer, CacheLine);
+REGISTER(beat_index, uint32_t);
+REGISTER(hits, uint64_t);
+REGISTER(misses, uint64_t);
+REGISTER(refills, uint64_t);
+REGISTER(writebacks, uint64_t);
+REGISTER(rx_beats, uint64_t);
+REGISTER(tx_beats, uint64_t);
+
+// Independent ingress slots allow I and D to submit in the same cycle.
+SERVICE(accept_i, ready=!pending[0], ARG(uint64_t) addr) {
+    L2Request request{};
+    request.address = addr;
+    requests.setnext(0, request);
+    pending.setnext(0, true);
+}
+
+SERVICE(accept_d, ready=!pending[1], ARG(uint64_t) addr, ARG(bool) writeback) {
+    L2Request request{};
+    request.address = addr;
+    request.writeback = writeback;
+    requests.setnext(1, request);
+    pending.setnext(1, true);
+}
+
+SERVICE(read_i_beat, ready=cache_phase_is(phase.get(), CachePhase::SendLine) && active_port.get() == 0,
+        RESP(Int<UPPER_BEAT_BYTES * 8>) beat) {
+    uint32_t index = beat_index.get();
+    beat = buffer.get() >> (index * UPPER_BEAT_BYTES * 8U);
+    tx_beats.setnext(tx_beats + 1ULL);
+    if (index + 1U == CACHE_LINE_BYTES / UPPER_BEAT_BYTES) {
+        pending.setnext(0, false);
+        phase.setnext(CachePhase::Idle);
+    } else {
+        beat_index.setnext(index + 1U);
+    }
+}
+
+SERVICE(read_d_beat, ready=cache_phase_is(phase.get(), CachePhase::SendLine) && active_port.get() == 1,
+        RESP(Int<UPPER_BEAT_BYTES * 8>) beat) {
+    uint32_t index = beat_index.get();
+    beat = buffer.get() >> (index * UPPER_BEAT_BYTES * 8U);
+    tx_beats.setnext(tx_beats + 1ULL);
+    if (index + 1U == CACHE_LINE_BYTES / UPPER_BEAT_BYTES) {
+        pending.setnext(1, false);
+        phase.setnext(CachePhase::Idle);
+    } else {
+        beat_index.setnext(index + 1U);
+    }
+}
+
+SERVICE(write_beat, ready=cache_phase_is(phase.get(), CachePhase::ReceiveWriteback),
+        ARG(Int<UPPER_BEAT_BYTES * 8>) beat) {
+    uint32_t index = beat_index.get();
+    buffer.setnext(buffer.get() | (CacheLine(beat) << (index * UPPER_BEAT_BYTES * 8U)));
+    rx_beats.setnext(rx_beats + 1ULL);
+    if (index + 1U == CACHE_LINE_BYTES / UPPER_BEAT_BYTES) {
+        wait_cycles.setnext(REFILL_CYCLES - 1);
+        phase.setnext(CachePhase::Refill);
+    } else {
+        beat_index.setnext(index + 1U);
+    }
+}
+
+SERVICE(write_ack, ready=cache_phase_is(phase.get(), CachePhase::AckWriteback)) {
+    pending.setnext(active_port.get(), false);
+    phase.setnext(CachePhase::Idle);
+}
+
+TICK_IMPL() {
+    CachePhase current = phase.get();
+    if (cache_phase_is(current, CachePhase::Idle)) {
+        if (pending[0] || pending[1]) {
+            uint32_t preferred = preferred_port.get();
+            uint32_t selected = pending[preferred] ? preferred : 1U - preferred;
+            active_port.setnext(selected);
+            active_request.setnext(requests[selected]);
+            preferred_port.setnext(1U - selected);
+            wait_cycles.setnext(LOOKUP_CYCLES - 1);
+            phase.setnext(CachePhase::Lookup);
+        }
+    } else if (cache_phase_is(current, CachePhase::Lookup)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+            return;
+        }
+        L2Request request = active_request.get();
+        uint32_t set = cache_set(request.address, SETS);
+        uint32_t base = set * CACHE_L2_WAYS;
+        uint32_t hit = CACHE_L2_WAYS;
+        uint32_t empty = CACHE_L2_WAYS;
+        for (uint32_t way = 0; way < CACHE_L2_WAYS; ++way) {
+            if (entries[base + way].valid) {
+                if (entries[base + way].address == request.address) hit = way;
+            } else if (empty == CACHE_L2_WAYS) {
+                empty = way;
+            }
+        }
+        if (hit != CACHE_L2_WAYS) {
+            hits.setnext(hits + 1ULL);
+            beat_index.setnext(0);
+            allocate.setnext(false);
+            if (request.writeback) {
+                slot.setnext(base + hit);
+                buffer.setnext(CacheLine(0));
+                phase.setnext(CachePhase::ReceiveWriteback);
+            } else {
+                buffer.setnext(entries[base + hit].line);
+                phase.setnext(CachePhase::SendLine);
+            }
+        } else {
+            uint32_t way = empty == CACHE_L2_WAYS ? next_way[set] : empty;
+            uint32_t index = base + way;
+            slot.setnext(index);
+            allocate.setnext(true);
+            misses.setnext(misses + 1ULL);
+            if (entries[index].valid && entries[index].dirty) {
+                wait_cycles.setnext(REQUEST_CYCLES - 1);
+                phase.setnext(CachePhase::RequestWriteback);
+            } else if (request.writeback) {
+                beat_index.setnext(0);
+                buffer.setnext(CacheLine(0));
+                phase.setnext(CachePhase::ReceiveWriteback);
+            } else {
+                wait_cycles.setnext(REQUEST_CYCLES - 1);
+                phase.setnext(CachePhase::RequestRead);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::RequestRead) ||
+               cache_phase_is(current, CachePhase::RequestWriteback)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+        } else {
+            bool writeback = cache_phase_is(current, CachePhase::RequestWriteback);
+            uint32_t victim_slot = slot.get();
+            uint64_t target = writeback ? entries[victim_slot].address : active_request.get().address;
+            if (lower_request(target, writeback)) {
+                beat_index.setnext(0);
+                if (writeback) {
+                    phase.setnext(CachePhase::SendWriteback);
+                } else {
+                    buffer.setnext(CacheLine(0));
+                    phase.setnext(CachePhase::ReceiveLine);
+                }
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::SendWriteback)) {
+        uint32_t index = beat_index.get();
+        uint32_t victim_slot = slot.get();
+        Int<LOWER_BEAT_BYTES * 8> beat = entries[victim_slot].line >> (index * LOWER_BEAT_BYTES * 8U);
+        if (lower_write(beat)) {
+            tx_beats.setnext(tx_beats + 1ULL);
+            if (index + 1U == CACHE_LINE_BYTES / LOWER_BEAT_BYTES) {
+                phase.setnext(CachePhase::WaitWriteback);
+            } else {
+                beat_index.setnext(index + 1U);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::WaitWriteback)) {
+        if (lower_ack()) {
+            writebacks.setnext(writebacks + 1ULL);
+            if (active_request.get().writeback) {
+                beat_index.setnext(0);
+                buffer.setnext(CacheLine(0));
+                phase.setnext(CachePhase::ReceiveWriteback);
+            } else {
+                wait_cycles.setnext(REQUEST_CYCLES - 1);
+                phase.setnext(CachePhase::RequestRead);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::ReceiveLine)) {
+        Int<LOWER_BEAT_BYTES * 8> beat = 0;
+        if (lower_read(beat)) {
+            uint32_t index = beat_index.get();
+            buffer.setnext(buffer.get() | (CacheLine(beat) << (index * LOWER_BEAT_BYTES * 8U)));
+            rx_beats.setnext(rx_beats + 1ULL);
+            if (index + 1U == CACHE_LINE_BYTES / LOWER_BEAT_BYTES) {
+                wait_cycles.setnext(REFILL_CYCLES - 1);
+                phase.setnext(CachePhase::Refill);
+            } else {
+                beat_index.setnext(index + 1U);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::Refill)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+            return;
+        }
+        L2Request request = active_request.get();
+        CacheEntry entry{};
+        entry.valid = true;
+        entry.dirty = request.writeback;
+        entry.address = request.address;
+        entry.line = buffer.get();
+        uint32_t index = slot.get();
+        entries.setnext(index, entry);
+        if (allocate.get()) {
+            next_way.setnext(index / CACHE_L2_WAYS, (index + 1U) % CACHE_L2_WAYS);
+            refills.setnext(refills + 1ULL);
+        }
+        beat_index.setnext(0);
+        phase.setnext(request.writeback ? CachePhase::AckWriteback : CachePhase::SendLine);
+    }
+}
+
+QUERY(stats, CacheStats) {
+    CacheStats result{};
+    result.hits = hits;
+    result.misses = misses;
+    result.refills = refills;
+    result.writebacks = writebacks;
+    result.rx_beats = rx_beats;
+    result.tx_beats = tx_beats;
+    return result;
+}
