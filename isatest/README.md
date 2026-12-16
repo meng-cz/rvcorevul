@@ -18,8 +18,9 @@
 ```bash
 make test-isa
 make test-isa ISATEST_DIR=/path/to/isa-vectors
+make test-rtl-isa
 ```
 
 `make test-isa` 默认使用本目录中已提交的向量。直接运行 `build/sim/isa/test` 时，通过 `ISATEST_DIR` 环境变量指定向量目录，支持绝对和相对路径。运行器按文件名顺序执行其中的所有 `.json` 文件。修改向量生成逻辑后，可用 `python3 isatest/generate_tests.py` 重新生成向量。
 
-`make test` 同时运行 ISA、核心冒烟、非法指令、MDU 和 FPU 测试。使用 `make rtl` 生成整核 SystemVerilog，或用 `make lint` 生成后运行 Verilator lint。构建产物位于 `build/`。
+`make test-rtl-isa` 使用同一组向量和测试程序，通过 Verilator 验证整核 SystemVerilog。`make test` 运行 C++ 仿真，覆盖 ISA、核心冒烟、非法指令、分支预测器、MDU、FPU 和缓存测试。构建产物位于 `build/`。

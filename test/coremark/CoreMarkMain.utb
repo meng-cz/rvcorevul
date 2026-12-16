@@ -22,7 +22,7 @@ SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint32_t) inst) {
     inst = instruction_memory[addr >> 2U];
 }
 
-SERVICE(dmem, handshake=true, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+SERVICE(dmem, ready=true, ARG(uint64_t) addr, ARG(bool) write,
         ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
     if (addr == CoreMarkHarness::DoneAddress) {
         coremark.complete(write, wdata, wmask);

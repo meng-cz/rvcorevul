@@ -32,7 +32,6 @@ SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint32_t) inst) {
 }
 
 SERVICE(dmem,
-    handshake=true,
     ready=((test_cycle % 5ULL) != 2ULL),
     ARG(uint64_t) addr,
     ARG(bool) write,

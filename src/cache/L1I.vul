@@ -15,12 +15,12 @@ INTERFACE() {
     QUERY(stats, CacheStats);
 }
 
-REGISTER(entries, CacheEntry, dims=[SETS * CACHE_L1_WAYS]);
-REGISTER(next_way, uint8_t, dims=[SETS]);
+// Only refills insert lines. FIFO is round-robin once all ways are valid.
+MAP(lines, uint64_t, CacheLine, ways=CACHE_L1_WAYS, sets=SETS, policy=fifo,
+    KeyHash(uint64_t, key / CACHE_LINE_BYTES));
 REGISTER(phase, CachePhase);
 REGISTER(address, uint64_t);
 REGISTER(wait_cycles, uint32_t);
-REGISTER(slot, uint32_t);
 REGISTER(buffer, CacheLine);
 REGISTER(beat_index, uint32_t);
 REGISTER(instruction, uint32_t);
@@ -54,25 +54,12 @@ TICK_IMPL() {
             return;
         }
         uint64_t line_addr = cache_line_base(address.get());
-        uint32_t set = cache_set(line_addr, SETS);
-        uint32_t base = set * CACHE_L1_WAYS;
-        uint32_t hit = CACHE_L1_WAYS;
-        uint32_t empty = CACHE_L1_WAYS;
-        for (uint32_t way = 0; way < CACHE_L1_WAYS; ++way) {
-            if (entries[base + way].valid) {
-                if (entries[base + way].address == line_addr) hit = way;
-            } else if (empty == CACHE_L1_WAYS) {
-                empty = way;
-            }
-        }
-        if (hit != CACHE_L1_WAYS) {
-            instruction.setnext(static_cast<uint32_t>(cache_read_word(entries[base + hit].line,
-                                                                     address.get())));
+        if (lines.read(line_addr)) {
+            CacheLine line = lines.value();
+            instruction.setnext(static_cast<uint32_t>(cache_read_word(line, address.get())));
             hits.setnext(hits + 1ULL);
             phase.setnext(CachePhase::Ready);
         } else {
-            uint32_t way = empty == CACHE_L1_WAYS ? next_way[set] : empty;
-            slot.setnext(base + way);
             misses.setnext(misses + 1ULL);
             wait_cycles.setnext(REQUEST_CYCLES - 1);
             phase.setnext(CachePhase::RequestRead);
@@ -103,14 +90,9 @@ TICK_IMPL() {
             wait_cycles.setnext(wait_cycles.get() - 1U);
             return;
         }
-        CacheEntry entry{};
-        entry.valid = true;
-        entry.address = cache_line_base(address.get());
-        entry.line = buffer.get();
-        uint32_t index = slot.get();
-        entries.setnext(index, entry);
-        next_way.setnext(index / CACHE_L1_WAYS, (index + 1U) % CACHE_L1_WAYS);
-        instruction.setnext(static_cast<uint32_t>(cache_read_word(entry.line, address.get())));
+        CacheLine line = buffer.get();
+        lines.writenext(cache_line_base(address.get()), line);
+        instruction.setnext(static_cast<uint32_t>(cache_read_word(line, address.get())));
         refills.setnext(refills + 1ULL);
         phase.setnext(CachePhase::Ready);
     }

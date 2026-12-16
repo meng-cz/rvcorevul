@@ -149,7 +149,7 @@ REGISTER(pack_target_scale_q, int32_t);
 
 QUERY(busy_status, bool) { return !fpu_state_is(state.get(), FpuState::FPU_IDLE); }
 
-SERVICE(s1input, handshake=true, ready=(fpu_state_is(state.get(), FpuState::FPU_IDLE)), ARG(uint32_t) inst,
+SERVICE(s1input, ready=(fpu_state_is(state.get(), FpuState::FPU_IDLE)), ARG(uint32_t) inst,
     ARG(uint64_t) rs1, ARG(uint64_t) rs2, ARG(uint64_t) rs3, ARG(uint8_t) frm) {
     Int<7> opcode = inst & 0x7fU;
     bool fused = opcode == 0x43U || opcode == 0x47U || opcode == 0x4bU || opcode == 0x4fU;
@@ -169,7 +169,7 @@ SERVICE(s1input, handshake=true, ready=(fpu_state_is(state.get(), FpuState::FPU_
     state.setnext(FpuState::FPU_COMPUTE);
 }
 
-SERVICE(sNoutput, handshake=true, ready=(fpu_state_is(state.get(), FpuState::FPU_RESPONSE)),
+SERVICE(sNoutput, ready=(fpu_state_is(state.get(), FpuState::FPU_RESPONSE)),
     RESP(uint64_t) result, RESP(uint8_t) fflags) {
     result = sn_result;
     fflags = sn_fflags.get().to<uint8_t>();

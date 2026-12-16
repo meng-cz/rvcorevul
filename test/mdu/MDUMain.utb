@@ -115,19 +115,18 @@ SIMULATION() {
         bool multiply = op == CORE_MDU_MUL || op == CORE_MDU_MULH ||
                         op == CORE_MDU_MULHSU || op == CORE_MDU_MULHU;
         uint32_t expected_edges = multiply ? 52U : 68U;
-        uint32_t expected_prep_remaining = multiply ? 52U : 63U;
         uint32_t edges = 0;
         bool output_ready;
         do {
             sim_nextcycle();
             ++test_cycle;
             ++edges;
-            if (edges == 1U) {
-                CoreMduStatus inflight = status();
-                if (!inflight.busy || inflight.remaining != expected_prep_remaining) {
-                    fail("wrong prep remaining", case_id, op, word_op, lhs, rhs,
-                         inflight.remaining, expected_prep_remaining);
-                }
+            CoreMduStatus inflight = status();
+            uint32_t remaining = expected_edges - edges + 1U;
+            if (remaining > 63U) remaining = 63U;
+            if (!inflight.busy || inflight.remaining != remaining) {
+                fail("wrong remaining cycles", case_id, op, word_op, lhs, rhs,
+                     inflight.remaining, remaining);
             }
             output_ready = sNoutput(result);
         } while (!output_ready && edges < expected_edges);
@@ -167,7 +166,12 @@ SIMULATION() {
         CORE_MDU_MUL, CORE_MDU_DIV, CORE_MDU_DIVU, CORE_MDU_REM, CORE_MDU_REMU
     };
 
+    // Abort with a partial product in flight and start a fresh operation immediately.
     sim_reset();
+    if (!s1input(CORE_MDU_MULHU, false, ~0ULL, ~0ULL)) std::exit(1);
+    for (unsigned i = 0; i < 3; ++i) sim_nextcycle();
+    sim_reset();
+    if (status().busy || status().remaining != 0) std::exit(1);
     uint32_t case_id = 0;
     for (uint8_t op : full_ops) {
         for (uint64_t lhs : boundary) {

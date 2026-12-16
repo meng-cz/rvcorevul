@@ -256,7 +256,6 @@ REGISTER(fma_sum_q_eq_zero, bool);
 
 // Request acceptance is the IDLE state of the reference state machine.
 SERVICE(arith_in,
-    handshake=true,
     ready=(fpuarith_state_is(state.get(), FpuArithState::FPUA_IDLE)),
     ARG(FpuArithRequest) request) {
     a_q.setnext(request.a);
@@ -279,7 +278,6 @@ SERVICE(arith_in,
 // cases short-circuit in ADD_PREP / MUL_PRODUCT / FMA_PRODUCT, which is why the
 // detection functions appear here as well as in the state machine.
 SERVICE(arith_out,
-    handshake=true,
     ready=(fpuarith_state_is(state.get(), FpuArithState::FPUA_ADD_SUM5)) ||
           (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_DONE) && !mul_fma) ||
           (fpuarith_state_is(state.get(), FpuArithState::FPUA_FMA_SUM5)) ||

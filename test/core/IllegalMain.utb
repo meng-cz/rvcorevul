@@ -20,7 +20,6 @@ SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint32_t) inst) {
 }
 
 SERVICE(dmem,
-    handshake=true,
     ready=true,
     ARG(uint64_t) addr,
     ARG(bool) write,

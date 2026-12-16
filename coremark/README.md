@@ -9,11 +9,23 @@ make coremark-bin
 make test-coremark
 make test-coremark COREMARK_TOP=src/core/CoreStatic.vul
 make test-coremark COREMARK_BIN=/path/to/coremark.bin
+make perf
 ```
 
-镜像位于 `coremark/build/coremark.bin`，仿真器位于 `build/sim/coremark/test`。仿真默认使用动态分支预测并以 `-O3` 构建，可通过命令行的 `CXXFLAGS` 覆盖。直接运行仿真器时，通过 `COREMARK_BIN` 指定平坦镜像。传入自备镜像时可复用相同的加载和完成协议。
+镜像位于 `coremark/build/coremark.bin`，动态和静态预测仿真器分别位于 `build/sim/coremark/test` 和 `build/sim/coremark-static/test`。仿真默认使用动态分支预测并以 `-O3` 构建，可通过命令行的 `CXXFLAGS` 覆盖。直接运行仿真器时，通过 `COREMARK_BIN` 指定平坦镜像。传入自备镜像时可复用相同的加载和完成协议。
 
-默认镜像使用 2,000 字节静态工作区、performance seeds 和 10 轮迭代，入口地址为 0。驱动将镜像加载到 128 KiB 指令和数据空间，在收到对 `0x10000000` 的完整 64 位完成码写入后输出 `COREMARK_SIM_RESULT`，包含模拟周期、退休数、CPI、分支预测统计和宿主仿真吞吐量。该镜像使用合成计时器，输出用于模拟器性能测量。
+默认镜像使用 2,000 字节静态工作区、performance seeds 和 10 轮迭代，入口地址为 0。驱动将镜像加载到 128 KiB 指令和数据空间，在收到对 `0x10000000` 的完整 64 位完成码写入后输出 `COREMARK_SIM_RESULT`，包含模拟周期、退休数、CPI、分支预测统计和宿主仿真吞吐量。镜像使用合成计时器，不能据此报告官方 CoreMark/MHz 分数。
+
+## 分支预测对比
+
+`make perf` 在无缓存顶层分别运行动态、静态预测，再运行下文的四组缓存配置。脚本以无缓存动态预测为基准，核对各组的完成码和退休指令数，并检查分支预测及缓存参数变化对统计量的影响。`make coremark-cache-sweep` 只运行基准和四组缓存配置。
+
+默认镜像的两组无缓存仿真均退休 3,681,166 条指令，记录 697,943 次分支预测。
+
+| 预测方式 | 模拟周期 | CPI | BTB 命中 | 误预测 | 预测准确率 |
+|---|---:|---:|---:|---:|---:|
+| 静态，始终预测顺序执行 | 9,606,359 | 2.609597 | 0 | 417,914 | 40.12% |
+| 动态，64 项 BTB | 8,970,967 | 2.436991 | 659,610 | 100,218 | 85.64% |
 
 ## 两级缓存仿真
 

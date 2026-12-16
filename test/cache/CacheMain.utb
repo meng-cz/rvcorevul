@@ -159,6 +159,18 @@ SIMULATION() {
             after.mem.reads == before.mem.reads + 4, "L2 writeback miss reread a full incoming line");
     require(data_access(writeback_miss) == 0x12345678ULL, "reload after L2 writeback allocation");
 
+    // A hit on the oldest of four lines must not change the FIFO victim.
+    reset();
+    for (uint64_t addr = 0; addr < 4 * CACHE_LINE_BYTES; addr += CACHE_LINE_BYTES) {
+        require(read_instruction(addr) == instruction_at(addr), "fill L1I set");
+    }
+    require(read_instruction(4) == instruction_at(4), "L1I oldest way hit");
+    require(read_instruction(256) == instruction_at(256), "L1I fifth line");
+    require(read_instruction(64) == instruction_at(64), "L1I second way retained");
+    require(cache_stats().l1i.hits == 2 && cache_stats().l1i.misses == 5, "L1I FIFO order");
+    require(read_instruction(0) == instruction_at(0) && cache_stats().l1i.misses == 6,
+            "L1I oldest line was not evicted");
+
     reset();
     bool i_done = false;
     bool d_done = false;

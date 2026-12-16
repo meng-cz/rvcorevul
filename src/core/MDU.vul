@@ -22,7 +22,7 @@ STRUCT(MduDivDatapath) {
 };
 
 ENUM(MduState) {
-    MDU_IDLE = 0, MDU_PREP, MDU_MUL_TERM, MDU_MUL_SHIFT, MDU_MUL_ACC,
+    MDU_IDLE = 0, MDU_PREP, MDU_MUL_WAIT,
     MDU_MUL_FINISH, MDU_DIV_RUN, MDU_DIV_FINISH, MDU_RESULT, MDU_RESPONSE
 };
 
@@ -67,26 +67,37 @@ REGISTER(negative_q, bool);
 REGISTER(dividend_negative_q, bool);
 REGISTER(zero_q, bool);
 
-REGISTER(groups, uint8_t);
+REGISTER(steps, uint8_t);
 
 REGISTER(lhs_q, uint64_t);
 REGISTER(rhs_q, uint64_t);
 REGISTER(original, uint64_t);
-REGISTER(lhs_mag, Int<64>);
-REGISTER(rhs_mag, Int<64>);
 
-REGISTER(mul_a_index, Int<2>);
-REGISTER(mul_b_index, Int<2>);
+// One 16 x 16 product per issue, aligned to its position in the 128-bit sum.
+// The accumulator feeds back on the third edge. Hold operands between issues.
+PIPELINE(partial_product, latency=2,
+    IREG(lhs_mag, Int<64>),
+    IREG(rhs_mag, Int<64>),
+    IREG(pair_index, Int<4>),
+    IVALID(issue),
+    OREG(partial, Int<128>),
+    OREG(next_pair, Int<4>),
+    OVALID(partial_valid)
+) {
+    Int<2> a = pair_index.at<3, 2>();
+    Int<2> b = pair_index.at<1, 0>();
+    Int<32> term = mdu_chunk(lhs_mag, a) * mdu_chunk(rhs_mag, b);
+    Int<3> shift_words = AddCarry(a, b);
+    next_pair = Int<4>(pair_index + 1U);
+    partial = Int<128>(term) << (shift_words.to<uint32_t>() * 16U);
+}
+
 REGISTER(product, Int<128>);
-REGISTER(mul_term_q, Int<32>);
-REGISTER(mul_partial_q, Int<128>);
-
 REGISTER(div_work, MduDivDatapath);
 REGISTER(selected, uint64_t);
 REGISTER(sn_result, uint64_t);
 
 SERVICE(s1input,
-    handshake=true,
     ready=(mdu_state_is(state.get(), MduState::MDU_IDLE)),
     ARG(uint8_t) op,
     ARG(bool) word_op,
@@ -124,47 +135,38 @@ TICK_IMPL() {
         uint64_t lhs_mag_bits = lhs_neg ? ((0ULL - lhs_bits) & mask) : lhs_bits;
         uint64_t rhs_mag_bits = rhs_neg ? ((0ULL - rhs_bits) & mask) : rhs_bits;
 
-        lhs_mag.setnext(lhs_mag_bits);
-        rhs_mag.setnext(rhs_mag_bits);
         negative_q.setnext(lhs_neg != rhs_neg);
         original.setnext(lhs_bits);
 
+        steps.setnext(0U);
         if (is_mul) {
             product.setnext(Int<128>(0));
-            mul_a_index.setnext(0U);
-            mul_b_index.setnext(0U);
-            state.setnext(MduState::MDU_MUL_TERM);
+            lhs_mag.setnext(lhs_mag_bits);
+            rhs_mag.setnext(rhs_mag_bits);
+            pair_index.setnext(0U);
+            issue.setnext(true);
+            state.setnext(MduState::MDU_MUL_WAIT);
         } else {
             MduDivDatapath initial{};
             initial.dividend = lhs_mag_bits;
             initial.divisor = rhs_mag_bits;
             div_work.setnext(initial);
-            groups.setnext(0U);
             dividend_negative_q.setnext(lhs_neg);
             zero_q.setnext(rhs_bits == 0ULL);
             state.setnext(MduState::MDU_DIV_RUN);
         }
-    } else if (mdu_state_is(st, MduState::MDU_MUL_TERM)) {
-        Int<16> a_chunk = mdu_chunk(lhs_mag.get(), mul_a_index.get());
-        Int<16> b_chunk = mdu_chunk(rhs_mag.get(), mul_b_index.get());
-        mul_term_q.setnext(a_chunk * b_chunk);
-        state.setnext(MduState::MDU_MUL_SHIFT);
-    } else if (mdu_state_is(st, MduState::MDU_MUL_SHIFT)) {
-        Int<3> shift_words = Int<3>(mul_a_index.get()) + Int<3>(mul_b_index.get());
-        mul_partial_q.setnext(Int<128>(mul_term_q.get()) << (shift_words.to<uint32_t>() * 16U));
-        state.setnext(MduState::MDU_MUL_ACC);
-    } else if (mdu_state_is(st, MduState::MDU_MUL_ACC)) {
-        uint8_t a = mul_a_index.get().to<uint8_t>();
-        uint8_t b = mul_b_index.get().to<uint8_t>();
-        bool done = a == 3U && b == 3U;
-        product.setnext(Int<128>(product.get() + mul_partial_q.get()));
-        if (b != 3U) {
-            mul_b_index.setnext(static_cast<uint8_t>(b + 1U));
-        } else if (!done) {
-            mul_b_index.setnext(0U);
-            mul_a_index.setnext(static_cast<uint8_t>(a + 1U));
+    } else if (mdu_state_is(st, MduState::MDU_MUL_WAIT)) {
+        steps.setnext(static_cast<uint8_t>(steps + 1U));
+        bool more = next_pair.get() != 0U;
+        issue.setnext(partial_valid && more);
+        if (partial_valid) {
+            product.setnext(Int<128>(product.get() + partial.get()));
+            if (more) {
+                pair_index.setnext(next_pair.get());
+            } else {
+                state.setnext(MduState::MDU_MUL_FINISH);
+            }
         }
-        state.setnext(done ? MduState::MDU_MUL_FINISH : MduState::MDU_MUL_TERM);
     } else if (mdu_state_is(st, MduState::MDU_MUL_FINISH)) {
         Int<128> prod = product.get();
         uint64_t low = Int<64>(prod.at<63, 0>()).to<uint64_t>();
@@ -181,8 +183,8 @@ TICK_IMPL() {
         state.setnext(MduState::MDU_RESULT);
     } else if (mdu_state_is(st, MduState::MDU_DIV_RUN)) {
         div_work.setnext(mdu_divide_step(div_work.get()));
-        groups.setnext(static_cast<uint8_t>(groups + 1U));
-        if (groups == 63U) {
+        steps.setnext(static_cast<uint8_t>(steps + 1U));
+        if (steps == 63U) {
             state.setnext(MduState::MDU_DIV_FINISH);
         }
     } else if (mdu_state_is(st, MduState::MDU_DIV_FINISH)) {
@@ -208,7 +210,6 @@ TICK_IMPL() {
 }
 
 SERVICE(sNoutput,
-    handshake=true,
     ready=(mdu_state_is(state.get(), MduState::MDU_RESPONSE)),
     RESP(uint64_t) result) {
     result = sn_result;
@@ -219,26 +220,20 @@ QUERY(status, CoreMduStatus) {
     CoreMduStatus value;
     MduState st = state.get();
     value.busy = !mdu_state_is(st, MduState::MDU_IDLE);
+    uint32_t latency = multiply ? CORE_MUL_LATENCY : CORE_DIV_LATENCY;
     uint32_t count;
     if (mdu_state_is(st, MduState::MDU_IDLE)) {
         count = 0U;
-    } else if (multiply) {
-        uint32_t index = (mul_a_index.get().to<uint32_t>() << 2) |
-                         mul_b_index.get().to<uint32_t>();
-        uint32_t triple = index * 3U;
-        if (mdu_state_is(st, MduState::MDU_PREP)) count = 52U;
-        else if (mdu_state_is(st, MduState::MDU_MUL_TERM)) count = 51U - triple;
-        else if (mdu_state_is(st, MduState::MDU_MUL_SHIFT)) count = 50U - triple;
-        else if (mdu_state_is(st, MduState::MDU_MUL_ACC)) count = 49U - triple;
-        else if (mdu_state_is(st, MduState::MDU_MUL_FINISH)) count = 3U;
-        else if (mdu_state_is(st, MduState::MDU_RESULT)) count = 2U;
-        else count = 1U;
+    } else if (mdu_state_is(st, MduState::MDU_PREP)) {
+        count = latency;
+    } else if (mdu_state_is(st, MduState::MDU_MUL_WAIT) || mdu_state_is(st, MduState::MDU_DIV_RUN)) {
+        count = latency - 1U - static_cast<uint32_t>(steps);
+    } else if (mdu_state_is(st, MduState::MDU_MUL_FINISH) || mdu_state_is(st, MduState::MDU_DIV_FINISH)) {
+        count = 3U;
+    } else if (mdu_state_is(st, MduState::MDU_RESULT)) {
+        count = 2U;
     } else {
-        if (mdu_state_is(st, MduState::MDU_PREP)) count = 67U;
-        else if (mdu_state_is(st, MduState::MDU_DIV_RUN)) count = 4U + (63U - static_cast<uint32_t>(groups));
-        else if (mdu_state_is(st, MduState::MDU_DIV_FINISH)) count = 3U;
-        else if (mdu_state_is(st, MduState::MDU_RESULT)) count = 2U;
-        else count = 1U;
+        count = 1U;
     }
     value.remaining = (count > 63U) ? 63U : count;
     return value;

@@ -32,7 +32,6 @@ REGISTER(sqrt_remainder, Int<130>);
 REGISTER(sqrt_root, Int<64>);
 
 SERVICE(s1input,
-    handshake=true,
     ready=!busy,
     ARG(bool) square_root,
     ARG(bool) sign,
@@ -102,7 +101,6 @@ TICK_IMPL() {
 }
 
 SERVICE(sNoutput,
-    handshake=true,
     ready=(busy && iteration == 64U),
     RESP(bool) sign,
     RESP(Int<256>) magnitude,
