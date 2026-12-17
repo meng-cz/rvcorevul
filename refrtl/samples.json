@@ -1,0 +1,76 @@
+{
+  "cpu": 24,
+  "rounds": 1024,
+  "mixed": {
+    "cycles": 60024,
+    "instret": 24418,
+    "samples_ns": {
+      "vulsimgen": [
+        13438738,
+        13365886,
+        13408292,
+        13341122,
+        13570865,
+        13330143,
+        13330165
+      ],
+      "sv_verilator": [
+        59608962,
+        59658257,
+        59529841,
+        59428232,
+        60319855,
+        59437119,
+        59561795
+      ]
+    },
+    "median_ns": {
+      "vulsimgen": 13365886,
+      "sv_verilator": 59561795
+    },
+    "kcycles_s": {
+      "vulsimgen": 4490.835848816906,
+      "sv_verilator": 1007.7600918508249
+    },
+    "sim_over_sv": 4.456254901470804,
+    "image_sha256": "db7f63caf81377e86dc7eec21d5eed98403400c9f4bbdd8d7ab64ed774906baf",
+    "ram_sha256": "091e10412dc0b6929c5ecf997cfb7e77f9b5fcf2b47086da44782f180595966c",
+    "state_sha256": "71687685e7fdcd0394fd8524b1eae41d3fdff1b2f1244b95e9fe663a82e63c8b"
+  },
+  "coremark": {
+    "cycles": 5556592,
+    "instret": 3681166,
+    "samples_ns": {
+      "vulsimgen": [
+        1271272219,
+        1270807485,
+        1262768187,
+        1274889763,
+        1263353988,
+        1265921477,
+        1264058701
+      ],
+      "sv_verilator": [
+        5072905926,
+        5047813554,
+        5053106597,
+        5082524642,
+        5074690820,
+        5063654064,
+        5107376335
+      ]
+    },
+    "median_ns": {
+      "vulsimgen": 1265921477,
+      "sv_verilator": 5072905926
+    },
+    "kcycles_s": {
+      "vulsimgen": 4389.365455089755,
+      "sv_verilator": 1095.346943360605
+    },
+    "sim_over_sv": 4.0072832463683685,
+    "image_sha256": "e40641b606020901d34b949f1d54be0cd55ddf0bfd96ba9635b3775de1580ceb",
+    "ram_sha256": "a32bfbd1ad54272f34367ecfd4e1af601ca1ab20c6c0bf3ba36f67351c7d82a9",
+    "state_sha256": "899df81ba76d6a005aadadd6a461886bd9b7af9dae266e5e7fbd1513415dd8a7"
+  }
+}

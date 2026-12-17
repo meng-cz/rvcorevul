@@ -33,6 +33,7 @@ INTERFACE() {
         RESP(bool) done,
         RESP(uint64_t) rdata);
     QUERY(status, CoreStatus);
+    QUERY(writeback, CoreMemWbStage);
     QUERY(registers, CoreRegisterFile);
     QUERY(float_registers, CoreFloatRegisterFile);
     QUERY(branch_stats, BranchPredictorStats);
@@ -242,6 +243,7 @@ QUERY(status, CoreStatus) {
     return s;
 }
 
+QUERY(writeback, CoreMemWbStage) { return mem_wb.get(); }
 QUERY(privilege, CoreCsrs) { return csrs.get(); }
 QUERY(squashed, uint64_t) { return flushed.get(); }
 

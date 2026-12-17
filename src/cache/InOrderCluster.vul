@@ -19,6 +19,9 @@ INTERFACE() {
     REQUEST(dpte, dims=[HARTS], ARG(uint64_t) addr, RESP(uint64_t) data);
     SERVICE(l1i, dims=[HARTS], ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
     SERVICE(l1d, dims=[HARTS], ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
+    SERVICE(observe, dims=[HARTS], RESP(CoreStatus) state, RESP(CoreCsrs) csrs,
+        RESP(CoreMemWbStage) wb, RESP(CoreRegisterFile) x, RESP(CoreFloatRegisterFile) f,
+        RESP(BranchPredictorStats) predictor, RESP(uint64_t) flushed);
     QUERY(hart_count, uint32_t);
     QUERY(stats, CoherenceStats);
     SERVICE(inspect, ARG(uint32_t) hart, RESP(CoreStatus) state, RESP(CoreCsrs) csrs);
@@ -61,4 +64,22 @@ USE_CHILD_QUERY(cores[*], privilege, privileges, CoreCsrs);
 SERVICE(inspect, ARG(uint32_t) hart, RESP(CoreStatus) state, RESP(CoreCsrs) csrs) {
     state = states()[hart];
     csrs = privileges()[hart];
+}
+
+// Read all harts at the same cycle boundary without advancing the cluster.
+USE_CHILD_QUERY(cores[*], writeback, writebacks, CoreMemWbStage);
+USE_CHILD_QUERY(cores[*], registers, int_files, CoreRegisterFile);
+USE_CHILD_QUERY(cores[*], float_registers, fp_files, CoreFloatRegisterFile);
+USE_CHILD_QUERY(cores[*], branch_stats, predictors, BranchPredictorStats);
+USE_CHILD_QUERY(cores[*], squashed, squashes, uint64_t);
+SERVICE(observe, dims=[HARTS], RESP(CoreStatus) state, RESP(CoreCsrs) csrs,
+        RESP(CoreMemWbStage) wb, RESP(CoreRegisterFile) x, RESP(CoreFloatRegisterFile) f,
+        RESP(BranchPredictorStats) predictor, RESP(uint64_t) flushed) {
+    state = states()[IDX];
+    csrs = privileges()[IDX];
+    wb = writebacks()[IDX];
+    x = int_files()[IDX];
+    f = fp_files()[IDX];
+    predictor = predictors()[IDX];
+    flushed = squashes()[IDX];
 }

@@ -1,0 +1,36 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "Bus.hpp"
+#include "../src/header.uh"
+TOP("../src/inorder/CorePipeline.vul");
+PROJECT("../src");
+
+GLOBAL() { Bus bus; }
+
+SERVICE(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes) { std::abort(); }
+SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) { std::abort(); }
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = bus.interrupts(); }
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = bus.entry(true, addr); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = bus.entry(false, addr); }
+SERVICE(iaccess, ARG(uint64_t) addr, RESP(bool) done, RESP(uint32_t) inst) {
+    done = bus.instruction(addr, inst);
+}
+SERVICE(daccess, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+        ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata) {
+    done = bus.access_data(addr, write, wdata, wmask, rdata);
+}
+QUERY(status, CoreStatus);
+QUERY(privilege, CoreCsrs);
+QUERY(squashed, uint64_t);
+QUERY(writeback, CoreMemWbStage);
+QUERY(registers, CoreRegisterFile);
+QUERY(float_registers, CoreFloatRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+
+SIMULATION() {
+    bus.run([&] { sim_reset(); }, [&] { sim_nextcycle(); },
+            [&] { return status(); }, [&] { return privilege(); },
+            [&] { return branch_stats(); }, [&] { return squashed(); },
+            [&] { return writeback(); }, [&] { return registers(); },
+            [&] { return float_registers(); });
+}

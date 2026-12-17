@@ -1,0 +1,43 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+#include "ClusterBus.hpp"
+
+TOP("../../src/cache/InOrderCluster.vul");
+PROJECT("../../src");
+PARAMETER(HARTS, 2);
+REQUEST(observe, dims=[2], RESP(CoreStatus) state, RESP(CoreCsrs) csrs,
+        RESP(CoreMemWbStage) wb, RESP(CoreRegisterFile) x, RESP(CoreFloatRegisterFile) f,
+        RESP(BranchPredictorStats) predictor, RESP(uint64_t) flushed);
+QUERY(stats, CoherenceStats);
+
+GLOBAL() { ClusterBus<REF_HARTS> bus; }
+
+SERVICE(backing_read, ARG(uint64_t) base, RESP(CacheLine) data) {
+    data = std::bit_cast<CacheLine>(bus.read(base));
+}
+SERVICE(backing_write, ARG(uint64_t) base, ARG(CacheLine) data) {
+    bus.write(base, data.get_data());
+}
+SERVICE(device, ARG(CacheAccess) op, RESP(uint64_t) value) {
+    value = bus.device(op);
+}
+SERVICE(interrupts, dims=[2], RESP(uint64_t) pending) { pending = 0; }
+SERVICE(ipte, dims=[2], ARG(uint64_t) addr, RESP(uint64_t) data) { data = bus.pte(IDX, true, addr); }
+SERVICE(dpte, dims=[2], ARG(uint64_t) addr, RESP(uint64_t) data) { data = bus.pte(IDX, false, addr); }
+
+SIMULATION() {
+    bus.run([&] { sim_reset(); }, [&] { sim_nextcycle(); }, [&] { return stats(); },
+        [&](auto hart, bool last) {
+            constexpr unsigned h = decltype(hart)::value;
+            CoreStatus state{};
+            CoreCsrs csrs{};
+            CoreMemWbStage wb{};
+            CoreRegisterFile x{};
+            CoreFloatRegisterFile f{};
+            BranchPredictorStats predictor{};
+            uint64_t flushed = 0;
+            observe<h>(state, csrs, wb, x, f, predictor, flushed);
+            bus.hart(h, last, state, csrs, predictor, flushed, wb, x, f);
+        });
+}

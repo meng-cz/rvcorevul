@@ -327,3 +327,6 @@ $(COH_RTL_TESTS) $(COH_RTL_STRESS): test-rtl-cluster-%:
 	$(PYTHON) test/cache/regress.py "$(COH_DIR)/rtl/obj_dir/V$(COH_TOP)_sim_top" "$(OOO_CROSS)" $(COH_N)
 
 include test/bench/bench.mk
+
+include refrtl/ref.mk
+include refrtl/cache/cache.mk

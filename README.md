@@ -27,6 +27,10 @@
 
 `make bench-speed` 使用相同的 C++ 编译器和 `-O3`，比较 `vulsimgen` 与 `vulrtlgen + Verilator` 的仿真吞吐量。覆盖无缓存顺序单核、无缓存乱序单核、顺序双核和乱序双核。构建参数、正确性检查与实测结果见[测速说明](test/bench/README.md)。
 
+另有一份[原生 SystemVerilog 无缓存顺序核](refrtl/README.md)。`make ref-check` 将其与 `CorePipeline` 逐拍对照，`make ref-speed` 比较 `vulsimgen` 与原生 SV 经 Verilator 编译后的仿真速度。
+
+[原生 SV 多核顺序核与两级一致性缓存](refrtl/cache/README.md) 复用同一份顺序核。`make ref-cache-check` 逐拍检查缓存端口和双核、四核系统，`make ref-cache-speed` 在相同裸机镜像上对比两条路径的吞吐量。
+
 ## 构建与仿真
 
 作为子模块使用时，在主项目根目录构建工具，再进入本目录运行测试。

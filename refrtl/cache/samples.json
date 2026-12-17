@@ -1,0 +1,174 @@
+{
+  "cpu": 24,
+  "rounds": 1024,
+  "results": {
+    "MM": {
+      "cycles": 67152,
+      "instret": 49610,
+      "samples_ns": {
+        "vulsimgen": [
+          38891961,
+          39154180,
+          39061757,
+          38731461,
+          38984208,
+          39207957,
+          38971022
+        ],
+        "sv_verilator": [
+          170324533,
+          169753854,
+          170389995,
+          169930303,
+          170038872,
+          170122128,
+          169968504
+        ]
+      },
+      "median_ns": {
+        "vulsimgen": 38984208,
+        "sv_verilator": 170038872
+      },
+      "kcycles_s": {
+        "vulsimgen": 1722.5436515216622,
+        "sv_verilator": 394.92146242889686
+      },
+      "sim_over_sv": 4.3617372449890475,
+      "image_sha256": "b17bb7b815fb290cd1b1bc56095d16c2b13b05118e634e73e3ee288cfaa96e01",
+      "ram_sha256": "bbc51f3c689a7829bffa6a960c15ea7b02a650c2ef0e105a4d228e5139bd1fd9",
+      "state_sha256": "35f75c9b9fc3c03af5144d683af8984e888e9bee663f3eac801d76cb255437e7",
+      "report": [
+        "hart=0 mode=3 satp=0 pc=241c mcause=0 epc=0 tval=0 retired=24835",
+        "hart=1 mode=3 satp=0 pc=2424 mcause=0 epc=0 tval=0 retired=24775",
+        "cycles=67152 io=2 I=42 D=12891 miss=10347 L2=6244 ram=4145 evict=4116 inv=8250 writes=14738 amo=6206 sc=2050 fail=2 contended=2099"
+      ]
+    },
+    "SU": {
+      "cycles": 114957,
+      "instret": 49673,
+      "samples_ns": {
+        "vulsimgen": [
+          63633512,
+          63270206,
+          63575175,
+          62839357,
+          63216923,
+          62634055,
+          63425450
+        ],
+        "sv_verilator": [
+          309817540,
+          309486882,
+          308962667,
+          310059874,
+          308884082,
+          310004184,
+          310045548
+        ]
+      },
+      "median_ns": {
+        "vulsimgen": 63270206,
+        "sv_verilator": 309817540
+      },
+      "kcycles_s": {
+        "vulsimgen": 1816.9215380774958,
+        "sv_verilator": 371.0474235900266
+      },
+      "sim_over_sv": 4.896736704160565,
+      "image_sha256": "37cc6362d42e0d789b66c1e48a2e197a5aaf24a8547402d3739b48aefab16ca1",
+      "ram_sha256": "c52c2968f887dceba90f26e1f5142c758c9860dc2f9d9a59d362a17531a87ad7",
+      "state_sha256": "1d56df817a95b17536be103128207eed9f5ed268535e396bce11d4eabf471f8e",
+      "report": [
+        "hart=0 mode=1 satp=8000000000000012 pc=241c mcause=0 epc=68 tval=0 retired=24872",
+        "hart=1 mode=0 satp=8000000000000015 pc=2420 mcause=0 epc=68 tval=0 retired=24801",
+        "cycles=114957 io=2 I=44 D=12904 miss=10338 L2=6236 ram=4146 evict=4116 inv=8241 writes=14739 amo=6207 sc=2050 fail=2 contended=1936"
+      ]
+    },
+    "MMMM": {
+      "cycles": 68976,
+      "instret": 98958,
+      "samples_ns": {
+        "vulsimgen": [
+          124838938,
+          124453625,
+          125079590,
+          123456970,
+          124481945,
+          124662827,
+          124886571
+        ],
+        "sv_verilator": [
+          389655347,
+          389919694,
+          390451931,
+          391253576,
+          391415140,
+          391580496,
+          391505603
+        ]
+      },
+      "median_ns": {
+        "vulsimgen": 124662827,
+        "sv_verilator": 391253576
+      },
+      "kcycles_s": {
+        "vulsimgen": 553.3004638182961,
+        "sv_verilator": 176.29487429911694
+      },
+      "sim_over_sv": 3.1384943323962964,
+      "image_sha256": "d7e92aa7c57ba25073d8f99e55fd2ad62ea13d47e961e740d70bc43800535e73",
+      "ram_sha256": "d2aef13b0e0cee297364cccd1d3a350d58f610313c4c4a13a56612b06912631b",
+      "state_sha256": "2323697827798dfaa51a40b20195c75db0555a7dec36046d1b61571d3ecea40f",
+      "report": [
+        "hart=0 mode=3 satp=0 pc=239e mcause=0 epc=0 tval=0 retired=24767",
+        "hart=1 mode=3 satp=0 pc=239e mcause=0 epc=0 tval=0 retired=24761",
+        "hart=2 mode=3 satp=0 pc=239e mcause=0 epc=0 tval=0 retired=24714",
+        "hart=3 mode=3 satp=0 pc=23a6 mcause=0 epc=0 tval=0 retired=24716",
+        "cycles=68976 io=2 I=76 D=17479 miss=28684 L2=20517 ram=8243 evict=12117 inv=24547 writes=29297 amo=12442 sc=4100 fail=7 contended=12354"
+      ]
+    },
+    "SUUU": {
+      "cycles": 139550,
+      "instret": 114186,
+      "samples_ns": {
+        "vulsimgen": [
+          235835584,
+          236907443,
+          236760853,
+          234277339,
+          234031585,
+          235017407,
+          234997670
+        ],
+        "sv_verilator": [
+          904967399,
+          905530511,
+          902050222,
+          904383590,
+          904303266,
+          903353619,
+          904372836
+        ]
+      },
+      "median_ns": {
+        "vulsimgen": 235017407,
+        "sv_verilator": 904372836
+      },
+      "kcycles_s": {
+        "vulsimgen": 593.7858041298192,
+        "sv_verilator": 154.3058287964766
+      },
+      "sim_over_sv": 3.848110008293981,
+      "image_sha256": "069f9f58515b5df9bb09e315c13fe9cdde409009ecd8a8b88b3796bfcecd6b8a",
+      "ram_sha256": "6e7a803e9b38ce173e093c197469bf818cdb2ebeaf53f9579332d3b23001ab0f",
+      "state_sha256": "36f09af944aaa5053a63dcb5f06247fcb1a87c2da0ee6cda85acd820d6d66b41",
+      "report": [
+        "hart=0 mode=1 satp=8000000000000012 pc=239e mcause=0 epc=68 tval=0 retired=28549",
+        "hart=1 mode=0 satp=8000000000000015 pc=239e mcause=0 epc=68 tval=0 retired=28549",
+        "hart=2 mode=0 satp=8000000000000018 pc=23a2 mcause=0 epc=68 tval=0 retired=28543",
+        "hart=3 mode=0 satp=800000000000001b pc=239e mcause=0 epc=68 tval=0 retired=28545",
+        "cycles=139550 io=2 I=80 D=12810 miss=40966 L2=32802 ram=8244 evict=8213 inv=36829 writes=36910 amo=20055 sc=4100 fail=6 contended=5262"
+      ]
+    }
+  }
+}

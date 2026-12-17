@@ -1,8 +1,8 @@
 # rvcorevul 代码索引
 
-本索引收录 `src` 下的 33 个设计文件和 `test` 下的 42 个测试文件。每个源文件只列一次。共用组件的单测按被测模块归类，链接均相对于子项目根目录。
+本索引收录 `src` 下的 33 个设计文件、`test` 下的 42 个测试文件，以及 `refrtl` 下的原生 SystemVerilog 顺序核、缓存和对照驱动。每个源文件只列一次。共用组件的单测按被测模块归类，链接均相对于子项目根目录。
 
-[共用组件](#共用组件) · [五级顺序核](#五级顺序核) · [顺序核单核缓存](#顺序核单核缓存) · [双发射乱序核](#双发射乱序核) · [多核一致性缓存](#多核一致性缓存) · [整核测试与裸机程序](#整核测试与裸机程序)
+[共用组件](#共用组件) · [五级顺序核](#五级顺序核) · [原生 SV 顺序核](#原生-sv-顺序核) · [顺序核单核缓存](#顺序核单核缓存) · [双发射乱序核](#双发射乱序核) · [多核一致性缓存](#多核一致性缓存) · [整核测试与裸机程序](#整核测试与裸机程序)
 
 ## 共用组件
 
@@ -39,6 +39,33 @@
 单核顶层的 `interrupts` 使用 mip 位号，`ipte` 和 `dpte` 同拍返回自然对齐的 64 位物理内存数据。Bare 模式且关闭外部中断时可将三个输入接零。`privilege()` 返回 `CoreCsrs`，同步异常使 `status().error_pending` 有效一拍，随后核心继续在陷阱向量执行。
 
 单核物理 RAM 默认从零开始，容量为 128 KiB。8 字节设备窗口默认位于 `0x10000000`，无缓存顶层通过 `IO_BASE` 设置，带缓存顶层通过 `MMIO_ADDR` 设置。
+
+## 原生 SV 顺序核
+
+默认与无缓存 `CorePipeline` 逐拍对照，`COHERENT=1` 时通过 L1I 和 L1D 接入下述多核系统。原核的 `writeback` 查询只读取 MEM/WB 寄存器。构建、运行和计时方法见[参考核说明](refrtl/README.md)。
+
+| 文件 | 职责 |
+|---|---|
+| [Core.sv](refrtl/Core.sv) | 单核顶层，取指队列、跨字拼接、旁路、互锁、原子访存、退休和重定向 |
+| [CoreTypes.sv](refrtl/CoreTypes.sv) · [CoreOps.sv](refrtl/CoreOps.sv) | 流水级与端口类型、常量、RV64C 展开、译码、ALU 和执行辅助函数 |
+| [Predictor.sv](refrtl/Predictor.sv) · [PageWalker.sv](refrtl/PageWalker.sv) | 直接映射分支目标表，以及指令、数据各自使用的 Sv39/Sv48 页表遍历器 |
+| [Privilege.sv](refrtl/Privilege.sv) · [MulDiv.sv](refrtl/MulDiv.sv) | CSR 访问、特权切换、陷阱处理及带符号与无符号乘除 |
+| [Fpu.sv](refrtl/Fpu.sv) · [FpOps.sv](refrtl/FpOps.sv) | 单双精度多周期浮点数据通路、解包、特殊值和舍入 |
+| [Main.utb](refrtl/Main.utb) · [main.cpp](refrtl/main.cpp) · [Ports.hpp](refrtl/Ports.hpp) | 两种仿真入口和 Verilator 打包端口读取 |
+| [Bus.hpp](refrtl/Bus.hpp) | 两条路径共用的存储模型适配、逐拍检查和计时循环 |
+
+### 原生 SV 多核缓存
+
+对应 `InOrderCluster.vul` 的双核和四核配置。`observe` 从各核读取同一拍的状态，保留原有 `inspect` 接口。时序约定、测试和测速见[多核对照说明](refrtl/cache/README.md)。
+
+| 文件 | 职责 |
+|---|---|
+| [InOrderCluster.sv](refrtl/cache/InOrderCluster.sv) | 实例化顺序核阵列和缓存，连接中断、页表、RAM、设备及观测端口 |
+| [CoherentCache.sv](refrtl/cache/CoherentCache.sv) | 私有 L1I/L1D、轮询仲裁、失效广播、保留集、原子更新和事件计数 |
+| [SharedL2.sv](refrtl/cache/SharedL2.sv) | 非包含式共享 L2，整行填充、写直达和替换统计 |
+| [Cache.utb](refrtl/cache/Cache.utb) · [cache.cpp](refrtl/cache/cache.cpp) · [CacheUnit.hpp](refrtl/cache/CacheUnit.hpp) | 两条路径的缓存单测入口、四端口并发激励和独立字节模型 |
+| [Cluster.utb](refrtl/cache/Cluster.utb) · [cluster.cpp](refrtl/cache/cluster.cpp) | 多核 VUL 和原生 SV 驱动，同步采样各核 |
+| [CachePorts.hpp](refrtl/cache/CachePorts.hpp) · [ClusterBus.hpp](refrtl/cache/ClusterBus.hpp) | Verilator 端口适配、共用 RAM 和 MMIO、逐拍比较及仿真计时 |
 
 ## 顺序核单核缓存
 
