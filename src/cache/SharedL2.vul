@@ -22,10 +22,11 @@ REGISTER(evictions, uint64_t, ports=2);
 QUERY(replacements, uint64_t) { return evictions.get(); }
 
 SERVICE(read, ARG(uint64_t) base, RESP(CacheLine) data, RESP(bool) hit) {
-    uint32_t set = cache_set(base, SETS);
     bool found = lines.read<0>(base);
-    CacheLine value = lines.value<0>();
-    if (!found) {
+    CacheLine value{};
+    if (found) value = lines.value<0>();
+    else {
+        uint32_t set = cache_set(base, SETS);
         backing_read(base, value);
         lines.writenext<0>(base, value);
         occupied.setnext<1>(set, true);

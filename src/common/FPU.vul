@@ -37,8 +37,8 @@ inline FpuArithResult fpu_misc_calc(const FpuUnpacked &a, const FpuUnpacked &b,
                                     bool is_double) {
     FpuArithResult r{};
     r.direct = true;
-    uint64_t sign_mask = is_double ? 0x8000000000000000ULL : 0x0000000080000000ULL;
     if (op == 4U) {
+        uint64_t sign_mask = is_double ? 0x8000000000000000ULL : 0x0000000080000000ULL;
         uint64_t chosen_sign = (funct3 == 0U) ? (b.sign ? sign_mask : 0ULL) :
                                ((funct3 == 1U) ? ((b.raw & sign_mask) ^ sign_mask) :
                                                  ((a.raw ^ b.raw) & sign_mask));
@@ -160,9 +160,11 @@ SERVICE(s1input, ready=(fpu_state_is(state.get(), FpuState::FPU_IDLE)), ARG(uint
     uint8_t input_rm = static_cast<uint8_t>((inst >> 12) & 7U);
     uint8_t effective_rm = (input_rm == FP_RM_DYN) ? frm : input_rm;
 
-    operand_a.setnext(fpu_unpack(rs1, src_double));
-    operand_b.setnext(fpu_unpack(rs2, input_d));
-    operand_c.setnext(fpu_unpack(rs3, input_d));
+    uint8_t op = (inst >> 27) & 31U;
+    // Integer inputs to FCVT and FMV are consumed as bits.
+    if (fused || (op != 26U && op != 30U)) operand_a.setnext(fpu_unpack(rs1, src_double));
+    if (fused || op <= 5U || op == 0x14U) operand_b.setnext(fpu_unpack(rs2, input_d));
+    if (fused) operand_c.setnext(fpu_unpack(rs3, input_d));
     inst_q.setnext(inst);
     x_q.setnext(rs1);
     d_q.setnext(input_d);
@@ -183,25 +185,22 @@ TICK_IMPL() {
         return;
     }
 
-    uint32_t inst_r = inst_q;
-    uint8_t op = static_cast<uint8_t>((inst_r >> 27) & 31U);
-    uint8_t f3 = static_cast<uint8_t>((inst_r >> 12) & 7U);
-    Int<7> opcode = inst_r & 0x7fU;
-    bool fused = opcode == 0x43U || opcode == 0x47U || opcode == 0x4bU || opcode == 0x4fU;
-    bool divop = opcode == 0x53U && op == 3U;
-    bool sqrtop = opcode == 0x53U && op == 11U;
-    FpuUnpacked a = operand_a.get();
-    FpuUnpacked b = operand_b.get();
-    FpuUnpacked c = operand_c.get();
-
     if (fpu_state_is(st, FpuState::FPU_COMPUTE)) {
+        uint32_t inst_r = inst_q;
+        uint8_t op = static_cast<uint8_t>((inst_r >> 27) & 31U);
+        uint8_t f3 = static_cast<uint8_t>((inst_r >> 12) & 7U);
+        Int<7> opcode = inst_r & 0x7fU;
+        bool fused = opcode == 0x43U || opcode == 0x47U || opcode == 0x4bU || opcode == 0x4fU;
+        bool divop = opcode == 0x53U && op == 3U;
+        bool sqrtop = opcode == 0x53U && op == 11U;
         if (divop || sqrtop) {
             state.setnext(FpuState::FPU_DIV_PRESPEC0);
         } else if (fused || op == 0U || op == 1U || op == 2U) {
             FpuArithRequest request;
-            request.a = a;
-            request.b = b;
-            request.c = c;
+            request.a = operand_a.get();
+            request.b = operand_b.get();
+            if (fused) request.c = operand_c.get();
+            else request.c = FpuUnpacked{};
             request.arith_class = fused ? 3U : (op == 2U ? 2U : (op == 1U ? 1U : 0U));
             request.is_double = d_q;
             request.negate_product = opcode == 0x4bU || opcode == 0x4fU;
@@ -213,7 +212,7 @@ TICK_IMPL() {
         } else if (op == 8U || op == 24U || op == 26U) {
             state.setnext(FpuState::FPU_CVT_PREP);
         } else {
-            computed.setnext(fpu_misc_calc(a, b, op, f3, x_q, d_q));
+            computed.setnext(fpu_misc_calc(operand_a.get(), operand_b.get(), op, f3, x_q, d_q));
             state.setnext(FpuState::FPU_PACK_IN);
         }
     } else if (fpu_state_is(st, FpuState::FPU_ARITH_WAIT)) {
@@ -223,11 +222,11 @@ TICK_IMPL() {
             state.setnext(FpuState::FPU_PACK_IN);
         }
     } else if (fpu_state_is(st, FpuState::FPU_DIV_PRESPEC0)) {
+        bool sqrtop = (inst_q.get() >> 27) == 11U;
+        const auto &a = operand_a.get();
+        const auto &b = operand_b.get();
         // Same priority as the reference prepare stage, negative quiet NaNs
         // included.
-        bool sign = sqrtop ? false : (a.sign != b.sign);
-        int32_t scale = sqrtop ? (a.exponent - (d_q ? 52 : 23))
-                               : (a.exponent - b.exponent);
         bool immediate = true;
         uint64_t prepared = fpu_canonical_nan(d_q);
         uint8_t pf = 0U;
@@ -239,6 +238,7 @@ TICK_IMPL() {
             else if (a.zero) prepared = fpu_zero(a.sign, d_q);
             else immediate = false;
         } else {
+            bool sign = a.sign != b.sign;
             if (a.snan || b.snan) pf = static_cast<uint8_t>(FP_FFLAG_NV);
             else if (a.nan || b.nan) pf = 0U;
             else if ((a.zero && b.zero) || (a.inf && b.inf)) pf = static_cast<uint8_t>(FP_FFLAG_NV);
@@ -260,8 +260,6 @@ TICK_IMPL() {
             state.setnext(FpuState::FPU_DIV_PRESPEC1);
         } else {
             div_spec_q.setnext(false);
-            div_spec_value_q.setnext(0);
-            div_spec_flags_q.setnext(0);
             state.setnext(FpuState::FPU_DIV_START);
         }
     } else if (fpu_state_is(st, FpuState::FPU_DIV_PRESPEC1)) {
@@ -272,6 +270,9 @@ TICK_IMPL() {
         computed.setnext(value);
         state.setnext(FpuState::FPU_PACK_IN);
     } else if (fpu_state_is(st, FpuState::FPU_DIV_START)) {
+        bool sqrtop = (inst_q.get() >> 27) == 11U;
+        const auto &a = operand_a.get();
+        const auto &b = operand_b.get();
         bool sqrt = sqrtop;
         bool sign = sqrtop ? false : (a.sign != b.sign);
         int32_t scale = sqrtop ? (a.exponent - (d_q ? 52 : 23))
@@ -292,64 +293,43 @@ TICK_IMPL() {
             state.setnext(FpuState::FPU_PACK_IN);
         }
     } else if (fpu_state_is(st, FpuState::FPU_CVT_PREP)) {
-        bool source_double = (op == 8U) ? (((inst_r >> 25) & 1U) == 0U) : d_q;
-        bool dest_double = (op == 8U) ? (((inst_r >> 25) & 1U) != 0U) : d_q;
-        Int<5> type_field = (inst_r >> 20) & 31U;
-        bool word_int = type_field == 0U || type_field == 1U;
-        bool unsigned_int = type_field == 1U || type_field == 3U;
-        uint64_t int_bits = x_q & (word_int ? 0xffffffffULL : ~0ULL);
-
-        Int<256> prep_magnitude = Int<256>(a.significand);
-        int32_t prep_scale = a.exponent - (source_double ? 52 : 23);
-        bool prep_invalid = a.nan || a.inf;
-        bool prep_sign = a.sign;
-        bool prep_direct = true;
-        uint64_t direct_value = fpu_canonical_nan(dest_double);
-        uint8_t direct_flags = static_cast<uint8_t>(FP_FFLAG_NV);
-        if (op == 8U) {
-            direct_flags = a.snan ? static_cast<uint8_t>(FP_FFLAG_NV) : 0U;
-            if (a.nan) prep_direct = true;
-            else if (a.inf) direct_value = fpu_infinity(a.sign, dest_double);
-            else if (a.zero) direct_value = fpu_zero(a.sign, dest_double);
-            else prep_direct = false;
-        } else if (op == 26U) {
-            prep_direct = false;
-            prep_sign = !unsigned_int &&
-                        ((int_bits & (word_int ? 0x80000000ULL : 0x8000000000000000ULL)) != 0ULL);
+        uint32_t inst_r = inst_q;
+        uint8_t op = (inst_r >> 27) & 31U;
+        if (op == 26U) {
+            // Integer to float uses the normal packer, with scale zero.
+            Int<5> type_field = (inst_r >> 20) & 31U;
+            bool word_int = type_field == 0U || type_field == 1U;
+            bool unsigned_int = type_field == 1U || type_field == 3U;
             uint64_t mask = word_int ? 0xffffffffULL : ~0ULL;
-            uint64_t abs_bits = prep_sign ? ((0ULL - int_bits) & mask) : int_bits;
-            prep_magnitude = Int<256>(abs_bits);
-            prep_scale = 0;
-        } else {
-            prep_direct = false;
-        }
-
-        cvt_magnitude.setnext(prep_magnitude);
-        cvt_scale.setnext(prep_scale);
-        cvt_invalid.setnext(prep_invalid);
-        cvt_sign_q.setnext(prep_sign);
-        cvt_integer_mag.setnext(Int<256>(0));
-        cvt_shift.setnext(0);
-        cvt_guard.setnext(false);
-        cvt_sticky.setnext(false);
-        cvt_inexact.setnext(false);
-
-        if (op == 8U || op == 26U) {
+            uint64_t bits = x_q & mask;
             FpuArithResult value{};
-            value.direct = (op == 8U) ? prep_direct : false;
-            value.value = (op == 8U) ? direct_value : 0ULL;
-            value.flags = (op == 8U) ? direct_flags : 0U;
-            value.sign = prep_sign;
-            value.magnitude = (op == 8U && prep_direct) ? Int<256>(0) : prep_magnitude;
-            value.scale = (op == 8U && prep_direct) ? 0 : prep_scale;
+            value.sign = !unsigned_int && (bits & (word_int ? 0x80000000ULL : 0x8000000000000000ULL));
+            value.magnitude = Int<256>(value.sign ? ((0ULL - bits) & mask) : bits);
+            computed.setnext(value);
+            state.setnext(FpuState::FPU_PACK_IN);
+        } else if (op == 8U) {
+            const auto &a = operand_a.get();
+            FpuArithResult value{};
+            value.direct = a.nan || a.inf || a.zero;
+            value.sign = a.sign;
+            if (a.nan) {
+                value.value = fpu_canonical_nan(d_q);
+                if (a.snan) value.flags = static_cast<uint8_t>(FP_FFLAG_NV);
+            } else if (a.inf) value.value = fpu_infinity(a.sign, d_q);
+            else if (a.zero) value.value = fpu_zero(a.sign, d_q);
+            else {
+                value.magnitude = Int<256>(a.significand);
+                value.scale = a.exponent - (d_q ? 23 : 52);
+            }
             computed.setnext(value);
             state.setnext(FpuState::FPU_PACK_IN);
         } else {
-            FpuArithResult value{};
-            value.sign = prep_sign;
-            value.magnitude = prep_magnitude;
-            value.scale = prep_scale;
-            computed.setnext(value);
+            // Float to integer alone uses the conversion shifter and limiter.
+            const auto &a = operand_a.get();
+            cvt_magnitude.setnext(Int<256>(a.significand));
+            cvt_scale.setnext(a.exponent - (d_q ? 52 : 23));
+            cvt_invalid.setnext(a.nan || a.inf);
+            cvt_sign_q.setnext(a.sign);
             state.setnext(FpuState::FPU_CVT_SHIFT);
         }
     } else if (fpu_state_is(st, FpuState::FPU_CVT_SHIFT)) {
@@ -361,7 +341,7 @@ TICK_IMPL() {
         // magnitudes are always far outside the destination range, so they are
         // marked invalid here (this subsumes the reference's separate
         // cvt_scale >= 256 case).
-        if (!cvt_invalid && !a.zero) {
+        if (!cvt_invalid && !operand_a.get().zero) {
             if (cvt_scale > 203) {
                 cvt_invalid.setnext(true);
                 cvt_integer_mag.setnext(Int<256>(0));
@@ -405,8 +385,8 @@ TICK_IMPL() {
         Int<256> integer_mag = cvt_integer_mag;
         bool increment = (rm_q.get() == FP_RM_RNE && cvt_guard &&
                           (cvt_sticky || static_cast<bool>(integer_mag.at<0>()))) ||
-                         (rm_q.get() == FP_RM_RDN && a.sign && cvt_inexact) ||
-                         (rm_q.get() == FP_RM_RUP && !a.sign && cvt_inexact) ||
+                         (rm_q.get() == FP_RM_RDN && cvt_sign_q && cvt_inexact) ||
+                         (rm_q.get() == FP_RM_RUP && !cvt_sign_q && cvt_inexact) ||
                          (rm_q.get() == FP_RM_RMM && cvt_guard);
         bool carry = false;
         if (increment) {
@@ -426,6 +406,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_CVT_LIMIT);
     } else if (fpu_state_is(st, FpuState::FPU_CVT_LIMIT)) {
+        const auto &a = operand_a.get();
+        uint32_t inst_r = inst_q;
         Int<5> type_field = (inst_r >> 20) & 31U;
         bool word_int = type_field == 0U || type_field == 1U;
         bool unsigned_int = type_field == 1U || type_field == 3U;
@@ -433,13 +415,12 @@ TICK_IMPL() {
         bool invalid = cvt_invalid;
         Int<256> magnitude = cvt_integer_mag;
         if (!invalid) {
-            Int<256> signed_limit = Int<256>(1) << (width - 1U);
-            Int<256> unsigned_limit = (Int<256>(1) << width) - Int<256>(1);
             if (unsigned_int) {
-                if ((a.sign && fpu_any_256(magnitude)) || magnitude > unsigned_limit) invalid = true;
-            } else if ((!a.sign && magnitude >= signed_limit) ||
-                       (a.sign && magnitude > signed_limit)) {
-                invalid = true;
+                Int<256> limit = (Int<256>(1) << width) - Int<256>(1);
+                invalid = (a.sign && fpu_any_256(magnitude)) || magnitude > limit;
+            } else {
+                Int<256> limit = Int<256>(1) << (width - 1U);
+                invalid = a.sign ? magnitude > limit : magnitude >= limit;
             }
         }
         uint64_t final_value;
@@ -472,56 +453,67 @@ TICK_IMPL() {
     } else if (fpu_state_is(st, FpuState::FPU_PACK_IN)) {
         FpuArithResult value = computed.get();
         pack_direct.setnext(value.direct);
-        pack_value.setnext(value.value);
-        pack_flags.setnext(value.flags);
-        pack_sign.setnext(value.sign);
-        pack_magnitude.setnext(value.magnitude);
-        pack_scale.setnext(value.scale);
+        // Direct results keep exactly the same state sequence, without
+        // activating the 256-bit normalization and rounding datapath.
+        if (value.direct) {
+            pack_value.setnext(value.value);
+            pack_flags.setnext(value.flags);
+        } else {
+            pack_sign.setnext(value.sign);
+            pack_magnitude.setnext(value.magnitude);
+            pack_scale.setnext(value.scale);
+        }
         state.setnext(FpuState::FPU_PACK_LOD);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_LOD)) {
-        pack_msb_q.setnext(fpu_highest_set_bit_256(pack_magnitude.get()));
+        if (!pack_direct) pack_msb_q.setnext(fpu_highest_set_bit_256(pack_magnitude.get()));
         state.setnext(FpuState::FPU_PACK_EXP);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_EXP)) {
-        int32_t emin = d_q ? -1022 : -126;
-        Int<256> magnitude = pack_magnitude;
-        pack_exponent.setnext(fpu_any_256(magnitude)
-                                  ? pack_scale + static_cast<int32_t>(pack_msb_q.get().to<uint32_t>())
-                                  : emin);
+        if (!pack_direct) {
+            int32_t emin = d_q ? -1022 : -126;
+            Int<256> magnitude = pack_magnitude;
+            pack_exponent.setnext(fpu_any_256(magnitude)
+                                      ? pack_scale + static_cast<int32_t>(pack_msb_q.get().to<uint32_t>())
+                                      : emin);
+        }
         state.setnext(FpuState::FPU_PACK_S0);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S0)) {
-        int32_t emin = d_q ? -1022 : -126;
-        uint32_t fraction_bits = (d_q ? 53U : 24U) - 1U;
-        pack_target_scale_q.setnext(pack_exponent >= emin
-                                        ? pack_exponent - static_cast<int32_t>(fraction_bits)
-                                        : emin - static_cast<int32_t>(fraction_bits));
+        if (!pack_direct) {
+            int32_t emin = d_q ? -1022 : -126;
+            uint32_t fraction_bits = (d_q ? 53U : 24U) - 1U;
+            pack_target_scale_q.setnext(pack_exponent >= emin
+                                            ? pack_exponent - static_cast<int32_t>(fraction_bits)
+                                            : emin - static_cast<int32_t>(fraction_bits));
+        }
         state.setnext(FpuState::FPU_PACK_SHIFT);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT)) {
-        int32_t emin = d_q ? -1022 : -126;
-        int32_t signed_shift = pack_target_scale_q - pack_scale;
-        int64_t magnitude_shift = signed_shift < 0 ? -static_cast<int64_t>(signed_shift)
-                                                   : static_cast<int64_t>(signed_shift);
-        Int<256> magnitude = pack_magnitude;
-        if (!fpu_any_256(magnitude)) {
-            pack_exponent.setnext(emin);
-            pack_shift_right.setnext(true);
-            pack_shift_remaining.setnext(0U);
-            pack_shift_wide.setnext(false);
-            pack_shift_exact.setnext(false);
-        } else {
-            pack_shift_right.setnext(signed_shift >= 0);
-            pack_shift_remaining.setnext(magnitude_shift >= 256 ? 0U
-                                                                : static_cast<uint32_t>(magnitude_shift));
-            pack_shift_wide.setnext(magnitude_shift >= 256);
-            pack_shift_exact.setnext(magnitude_shift == 256);
+        if (!pack_direct) {
+            int32_t emin = d_q ? -1022 : -126;
+            int32_t signed_shift = pack_target_scale_q - pack_scale;
+            int64_t magnitude_shift = signed_shift < 0 ? -static_cast<int64_t>(signed_shift)
+                                                       : static_cast<int64_t>(signed_shift);
+            Int<256> magnitude = pack_magnitude;
+            if (!fpu_any_256(magnitude)) {
+                pack_exponent.setnext(emin);
+                pack_shift_right.setnext(true);
+                pack_shift_remaining.setnext(0U);
+                pack_shift_wide.setnext(false);
+                pack_shift_exact.setnext(false);
+            } else {
+                pack_shift_right.setnext(signed_shift >= 0);
+                pack_shift_remaining.setnext(magnitude_shift >= 256 ? 0U
+                                                                    : static_cast<uint32_t>(magnitude_shift));
+                pack_shift_wide.setnext(magnitude_shift >= 256);
+                pack_shift_exact.setnext(magnitude_shift == 256);
+            }
+            pack_shifted.setnext(magnitude);
+            pack_guard.setnext(false);
+            pack_next_bit.setnext(false);
+            pack_sticky_q.setnext(false);
         }
-        pack_shifted.setnext(magnitude);
-        pack_guard.setnext(false);
-        pack_next_bit.setnext(false);
-        pack_sticky_q.setnext(false);
         state.setnext(FpuState::FPU_PACK_SHIFT_1);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_1)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 1U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 1U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<0>());
                 pack_sticky_q.setnext(pack_sticky_q || pack_guard);
@@ -534,8 +526,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_2);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_2)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 2U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 2U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<1>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<0>()));
@@ -550,8 +542,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_4);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_4)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 4U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 4U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<3>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<2>()));
@@ -566,8 +558,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_8);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_8)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 8U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 8U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<7>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<6>()));
@@ -582,8 +574,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_16);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_16)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 16U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 16U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<15>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<14>()));
@@ -598,8 +590,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_32);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_32)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 32U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 32U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<31>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<30>()));
@@ -614,8 +606,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_64);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_64)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 64U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 64U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<63>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<62>()));
@@ -630,8 +622,8 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_SHIFT_128);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_SHIFT_128)) {
-        Int<256> shifted = pack_shifted;
-        if ((pack_shift_remaining.get() & 128U) != 0U) {
+        if (!pack_direct && (pack_shift_remaining.get() & 128U) != 0U) {
+            Int<256> shifted = pack_shifted;
             if (pack_shift_right) {
                 bool new_guard = static_cast<bool>(shifted.at<127>());
                 pack_next_bit.setnext(static_cast<bool>(shifted.at<126>()));
@@ -646,43 +638,47 @@ TICK_IMPL() {
         }
         state.setnext(FpuState::FPU_PACK_S2);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S2)) {
-        Int<256> shifted = pack_shifted;
-        if (pack_shift_wide) {
-            pack_rounded.setnext(Int<256>(0));
-            if (pack_shift_right && pack_shift_exact) {
-                pack_guard.setnext(static_cast<bool>(shifted.at<255>()));
-                pack_sticky_q.setnext(ReduceOr(shifted.at<254, 0>()));
-            } else if (pack_shift_right) {
-                pack_guard.setnext(false);
-                pack_sticky_q.setnext(fpu_any_256(shifted));
+        if (!pack_direct) {
+            Int<256> shifted = pack_shifted;
+            if (pack_shift_wide) {
+                pack_rounded.setnext(Int<256>(0));
+                if (pack_shift_right && pack_shift_exact) {
+                    pack_guard.setnext(static_cast<bool>(shifted.at<255>()));
+                    pack_sticky_q.setnext(ReduceOr(shifted.at<254, 0>()));
+                } else if (pack_shift_right) {
+                    pack_guard.setnext(false);
+                    pack_sticky_q.setnext(fpu_any_256(shifted));
+                } else {
+                    pack_guard.setnext(false);
+                    pack_sticky_q.setnext(false);
+                }
             } else {
-                pack_guard.setnext(false);
-                pack_sticky_q.setnext(false);
+                pack_rounded.setnext(pack_shifted);
             }
-        } else {
-            pack_rounded.setnext(pack_shifted);
         }
         state.setnext(FpuState::FPU_PACK_S3);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S3)) {
-        Int<256> rounded = pack_rounded;
-        bool increment = (rm_q.get() == FP_RM_RNE && pack_guard &&
-                          (pack_sticky_q || static_cast<bool>(rounded.at<0>()))) ||
-                         (rm_q.get() == FP_RM_RDN && pack_sign && (pack_guard || pack_sticky_q)) ||
-                         (rm_q.get() == FP_RM_RUP && !pack_sign && (pack_guard || pack_sticky_q)) ||
-                         (rm_q.get() == FP_RM_RMM && pack_guard);
-        bool carry = false;
-        if (increment) {
-            Int<256> next = rounded;
-            Int<33> sum = AddCarry(next.at<31, 0>(), Int<32>(1));
-            next.at<31, 0>() = sum.at<31, 0>();
-            pack_rounded.setnext(next);
-            carry = static_cast<bool>(sum.at<32>());
+        if (!pack_direct) {
+            Int<256> rounded = pack_rounded;
+            bool increment = (rm_q.get() == FP_RM_RNE && pack_guard &&
+                              (pack_sticky_q || static_cast<bool>(rounded.at<0>()))) ||
+                             (rm_q.get() == FP_RM_RDN && pack_sign && (pack_guard || pack_sticky_q)) ||
+                             (rm_q.get() == FP_RM_RUP && !pack_sign && (pack_guard || pack_sticky_q)) ||
+                             (rm_q.get() == FP_RM_RMM && pack_guard);
+            bool carry = false;
+            if (increment) {
+                Int<256> next = rounded;
+                Int<33> sum = AddCarry(next.at<31, 0>(), Int<32>(1));
+                next.at<31, 0>() = sum.at<31, 0>();
+                pack_rounded.setnext(next);
+                carry = static_cast<bool>(sum.at<32>());
+            }
+            pack_round_carry.setnext(carry);
+            pack_inexact.setnext(pack_guard || pack_sticky_q);
         }
-        pack_round_carry.setnext(carry);
-        pack_inexact.setnext(pack_guard || pack_sticky_q);
         state.setnext(FpuState::FPU_PACK_S3_HIGH);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S3_HIGH)) {
-        if (pack_round_carry) {
+        if (!pack_direct && pack_round_carry) {
             Int<256> next = pack_rounded;
             next.at<63, 32>() = next.at<63, 32>() + Int<32>(1);
             pack_rounded.setnext(next);
@@ -691,52 +687,52 @@ TICK_IMPL() {
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S4)) {
         uint32_t precision = d_q ? 53U : 24U;
         Int<256> rounded = pack_rounded;
-        if (static_cast<bool>(rounded.pick(precision))) {
+        if (!pack_direct && static_cast<bool>(rounded.pick(precision))) {
             pack_rounded.setnext(rounded >> 1U);
             pack_exponent.setnext(pack_exponent + 1);
         }
         state.setnext(FpuState::FPU_PACK_S5);
     } else if (fpu_state_is(st, FpuState::FPU_PACK_S5)) {
-        int32_t emax = d_q ? 1023 : 127;
-        int32_t emin = d_q ? -1022 : -126;
-        int32_t bias = d_q ? 1023 : 127;
-        uint32_t fraction_bits = (d_q ? 53U : 24U) - 1U;
-        Int<256> rounded = pack_rounded;
-        bool normal = static_cast<bool>(rounded.pick(fraction_bits));
-        bool tiny = fpu_tiny_after_rounding(normal, pack_exponent < emin, rm_q.get().to<uint8_t>(),
-                                            pack_guard, pack_next_bit, pack_sticky_q);
-        uint64_t value;
-        uint8_t flags;
-        if (pack_exponent > emax) {
-            flags = static_cast<uint8_t>(FP_FFLAG_OF | FP_FFLAG_NX);
-            bool to_infinity = rm_q.get() == FP_RM_RNE || rm_q.get() == FP_RM_RMM ||
-                               (rm_q.get() == FP_RM_RUP && !pack_sign) ||
-                               (rm_q.get() == FP_RM_RDN && pack_sign);
-            if (to_infinity) value = fpu_infinity(pack_sign, d_q);
-            else if (d_q) value = (pack_sign ? 0x8000000000000000ULL : 0ULL) | 0x7fefffffffffffffULL;
-            else value = 0xffffffff00000000ULL | (pack_sign ? 0x80000000ULL : 0ULL) | 0x7f7fffffULL;
-        } else if (d_q) {
-            uint64_t fraction = Int<52>(rounded.at<51, 0>()).to<uint64_t>();
-            uint64_t exp_field = normal
-                ? static_cast<uint64_t>((pack_exponent < emin ? emin : pack_exponent) + bias)
-                : 0ULL;
-            value = (pack_sign ? 0x8000000000000000ULL : 0ULL) | (exp_field << 52) | fraction;
-            flags = (pack_inexact ? static_cast<uint8_t>(FP_FFLAG_NX) : 0U) |
-                    ((tiny && pack_inexact) ? static_cast<uint8_t>(FP_FFLAG_UF) : 0U);
-        } else {
-            uint64_t fraction = Int<23>(rounded.at<22, 0>()).to<uint64_t>();
-            uint64_t exp_field = normal
-                ? static_cast<uint64_t>((pack_exponent < emin ? emin : pack_exponent) + bias)
-                : 0ULL;
-            uint64_t raw = (pack_sign ? 0x80000000ULL : 0ULL) | (exp_field << 23) | fraction;
-            value = fpu_box(raw, false);
-            flags = (pack_inexact ? static_cast<uint8_t>(FP_FFLAG_NX) : 0U) |
-                    ((tiny && pack_inexact) ? static_cast<uint8_t>(FP_FFLAG_UF) : 0U);
-        }
         if (pack_direct) {
             sn_result.setnext(pack_value);
             sn_fflags.setnext(pack_flags);
         } else {
+            int32_t emax = d_q ? 1023 : 127;
+            int32_t emin = d_q ? -1022 : -126;
+            int32_t bias = d_q ? 1023 : 127;
+            uint32_t fraction_bits = (d_q ? 53U : 24U) - 1U;
+            Int<256> rounded = pack_rounded;
+            bool normal = static_cast<bool>(rounded.pick(fraction_bits));
+            bool tiny = fpu_tiny_after_rounding(normal, pack_exponent < emin, rm_q.get().to<uint8_t>(),
+                                                pack_guard, pack_next_bit, pack_sticky_q);
+            uint64_t value;
+            uint8_t flags;
+            if (pack_exponent > emax) {
+                flags = static_cast<uint8_t>(FP_FFLAG_OF | FP_FFLAG_NX);
+                bool to_infinity = rm_q.get() == FP_RM_RNE || rm_q.get() == FP_RM_RMM ||
+                                   (rm_q.get() == FP_RM_RUP && !pack_sign) ||
+                                   (rm_q.get() == FP_RM_RDN && pack_sign);
+                if (to_infinity) value = fpu_infinity(pack_sign, d_q);
+                else if (d_q) value = (pack_sign ? 0x8000000000000000ULL : 0ULL) | 0x7fefffffffffffffULL;
+                else value = 0xffffffff00000000ULL | (pack_sign ? 0x80000000ULL : 0ULL) | 0x7f7fffffULL;
+            } else if (d_q) {
+                uint64_t fraction = Int<52>(rounded.at<51, 0>()).to<uint64_t>();
+                uint64_t exp_field = normal
+                    ? static_cast<uint64_t>((pack_exponent < emin ? emin : pack_exponent) + bias)
+                    : 0ULL;
+                value = (pack_sign ? 0x8000000000000000ULL : 0ULL) | (exp_field << 52) | fraction;
+                flags = (pack_inexact ? static_cast<uint8_t>(FP_FFLAG_NX) : 0U) |
+                        ((tiny && pack_inexact) ? static_cast<uint8_t>(FP_FFLAG_UF) : 0U);
+            } else {
+                uint64_t fraction = Int<23>(rounded.at<22, 0>()).to<uint64_t>();
+                uint64_t exp_field = normal
+                    ? static_cast<uint64_t>((pack_exponent < emin ? emin : pack_exponent) + bias)
+                    : 0ULL;
+                uint64_t raw = (pack_sign ? 0x80000000ULL : 0ULL) | (exp_field << 23) | fraction;
+                value = fpu_box(raw, false);
+                flags = (pack_inexact ? static_cast<uint8_t>(FP_FFLAG_NX) : 0U) |
+                        ((tiny && pack_inexact) ? static_cast<uint8_t>(FP_FFLAG_UF) : 0U);
+            }
             sn_result.setnext(value);
             sn_fflags.setnext(flags);
         }

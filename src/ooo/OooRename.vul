@@ -35,9 +35,9 @@ inline OooEntry rename_op(Tags &tags, uint64_t ticket, const Names &regs, const 
     const auto d = op.dec;
     // Read all names before publishing rd. The second lane sees the first
     // lane's new mapping, including WAW and read/modify/write pairs.
-    e.a = bind_source(tags, regs, d.use_frs1 ? 32 + d.rs1 : d.use_rs1 ? d.rs1 : 0);
-    e.b = bind_source(tags, regs, d.use_frs2 ? 32 + d.rs2 : d.use_rs2 ? d.rs2 : 0);
-    e.c = bind_source(tags, regs, d.use_frs3 ? 32 + d.frs3 : 0);
+    if (d.use_frs1 || d.use_rs1) e.a = bind_source(tags, regs, d.use_frs1 ? 32 + d.rs1 : d.rs1);
+    if (d.use_frs2 || d.use_rs2) e.b = bind_source(tags, regs, d.use_frs2 ? 32 + d.rs2 : d.rs2);
+    if (d.use_frs3) e.c = bind_source(tags, regs, 32 + d.frs3);
     e.dst = d.writes_frd ? 32 + d.rd : d.writes_rd ? d.rd : 0;
     if (e.dst) tags[e.dst] = ooo_slot(ticket) + 1;
     return e;
@@ -74,6 +74,6 @@ SERVICE(step, ARG(OooRegWrite) older, ARG(OooRegWrite) younger, ARG(bool) flush,
     }
     first = a;
     second = b;
-    architectural.setnext(regs);
-    renamed.setnext(tags);
+    if (older.dst || younger.dst) architectural.setnext(regs);
+    if (older.dst || younger.dst || flush || a.dst || b.dst) renamed.setnext(tags);
 }

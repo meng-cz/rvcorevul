@@ -33,15 +33,15 @@ inline bool allowed(const CoreTranslate &r, uint64_t entry) {
 REGISTER(cursor, Walk);
 
 SERVICE(translate, ARG(CoreTranslate) req, RESP(CorePhysical) result) {
-    Walk w = cursor.get();
     CorePhysical out{};
     out.pa = req.va;
     out.ready = req.valid;
-    uint8_t page = req.fetch ? TRAP_I_PAGE : req.store ? TRAP_S_PAGE : TRAP_L_PAGE;
     uint8_t access = req.fetch ? TRAP_I_ACCESS : req.store ? TRAP_S_ACCESS : TRAP_L_ACCESS;
-    bool resume = w.active && w.va == req.va && w.satp == req.satp;
-    w.active = false;
     if (req.valid && req.mode != 3 && (req.satp >> 60) != 0) {
+        Walk w = cursor.get();
+        bool resume = w.active && w.va == req.va && w.satp == req.satp;
+        w.active = false;
+        uint8_t page = req.fetch ? TRAP_I_PAGE : req.store ? TRAP_S_PAGE : TRAP_L_PAGE;
         bool sv48 = (req.satp >> 60) == 9;
         uint64_t upper = sv48 ? req.va >> 47 : req.va >> 38;
         bool canonical = upper == 0 || upper == (sv48 ? 0x1ffffULL : 0x3ffffffULL);
@@ -76,9 +76,12 @@ SERVICE(translate, ARG(CoreTranslate) req, RESP(CorePhysical) result) {
                 else out.pa = base | (req.va & offset);
             }
         }
+        if (w.active || cursor.get().active) cursor.setnext(w);
+    } else if (cursor.get().active) {
+        // An invalid or bare request cancels an in-flight walk.
+        cursor.setnext(Walk{});
     }
     if (out.ready && !out.fault && out.pa >= RAM_BYTES &&
         (req.fetch || (out.pa & ~7ULL) != IO_BASE)) out.fault = access;
     result = out;
-    cursor.setnext(w);
 }

@@ -15,10 +15,11 @@ BENCH_MAIN = $(if $(filter %-2,$*),-m test/cache/ClusterMain.utb -t src/cache/$(
 BENCH_HEADER = $(if $(filter %-2,$*),chrono,$(CURDIR)/test/CoreHarness.hpp)
 BENCH_ARGS ?=
 
-.PHONY: bench-build bench-speed
+.PHONY: bench-build bench-sim bench-speed
+bench-sim: $(BENCH_SIM)
 bench-build: $(BENCH_SIM) $(BENCH_RTL)
 bench-speed: bench-build
-	$(PYTHON) test/bench/speed.py --cross "$(OOO_CROSS)" $(BENCH_ARGS)
+	$(PYTHON) test/bench/speed.py --bench-dir "$(BENCH_DIR)" --cross "$(OOO_CROSS)" $(BENCH_ARGS)
 
 $(BENCH_SIM): $(BENCH_DIR)/%/sim/test: $(BENCH_SOURCES) $(VULTOOLS)/vulsimgen $(wildcard $(VULTOOLS)/vullib/*)
 	"$(VULTOOLS)/vulsimgen" $(BENCH_MAIN) -l "$(VULTOOLS)/vullib" -o "$(@D)" -f

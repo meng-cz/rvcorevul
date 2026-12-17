@@ -72,8 +72,6 @@ inline CoreExMemStage core_execute(const CoreIdExStage &id, uint64_t lhs, uint64
     e.is_float_mem = d.is_float_mem;
     e.mem_width = d.mem_width;
     e.mem_unsigned = d.mem_unsigned;
-    e.mem_addr = lhs + d.imm;
-    e.store_data = rhs_value;
 
     // FS=Off makes even a misaligned FP load/store an illegal instruction.
     // Check it after instruction fetch faults and before data address checks.
@@ -92,6 +90,8 @@ inline CoreExMemStage core_execute(const CoreIdExStage &id, uint64_t lhs, uint64
     else if (d.is_auipc) e.result = id.pc + d.imm;
     else if (d.is_jal || d.is_jalr) e.result = id.pc + ((id.raw & 3) == 3 ? 4 : 2);
     else if (d.is_load || d.is_store || e.atomic) {
+        e.mem_addr = lhs + d.imm;
+        if (d.is_store || e.atomic) e.store_data = rhs_value;
         if (!core_naturally_aligned(e.mem_addr, d.mem_width)) {
             e.writes_rd = false;
             e.writes_frd = false;
@@ -100,7 +100,7 @@ inline CoreExMemStage core_execute(const CoreIdExStage &id, uint64_t lhs, uint64
             e.error_code = read ? CORE_ERR_LOAD_MISALIGNED : CORE_ERR_STORE_MISALIGNED;
             e.error_value = e.mem_addr;
         }
-    } else if (!d.is_branch && !d.is_fence) {
+    } else if (!d.is_branch && !d.is_fence && !d.is_system && !d.is_muldiv && !d.is_fpu) {
         uint64_t rhs = d.use_imm ? d.imm : rhs_value;
         e.result = core_alu_execute(d, lhs, rhs);
     }
@@ -295,10 +295,13 @@ TICK_IMPL() {
     bool sc = ex_stage.atomic && kind == 3;
     bool rmw = ex_stage.atomic && !lr && !sc;
     bool mem_access = active && (ex_stage.is_load || ex_stage.is_store || ex_stage.atomic);
-    CoreTranslate data = core_translation(p, false);
-    data.valid = mem_access && !m.pending;
-    data.store = ex_stage.is_store || (ex_stage.atomic && !lr);
-    data.va = ex_stage.mem_addr;
+    CoreTranslate data{};
+    if (mem_access && !m.pending) {
+        data = core_translation(p, false);
+        data.valid = true;
+        data.store = ex_stage.is_store || (ex_stage.atomic && !lr);
+        data.va = ex_stage.mem_addr;
+    }
     CorePhysical phys{};
     translate_data(data, phys);
     bool memory_stall = mem_access && !m.pending && !phys.ready;
@@ -314,8 +317,10 @@ TICK_IMPL() {
         l1d(op, done, result);
         memory_stall = !done;
         m.pending = !done;
-        wb_data = core_load_extend(result, ex_stage.mem_width, ex_stage.mem_unsigned);
-        if (ex_stage.is_float_mem && ex_stage.mem_width == 4) wb_data |= 0xffffffff00000000ULL;
+        if (done) {
+            wb_data = core_load_extend(result, ex_stage.mem_width, ex_stage.mem_unsigned);
+            if (ex_stage.is_float_mem && ex_stage.mem_width == 4) wb_data |= 0xffffffff00000000ULL;
+        }
     } else if (mem_access && !memory_stall && !phys.fault) {
         if (!m.pending) m.pa = phys.pa;
         uint32_t lane = m.pa & 7;
@@ -353,25 +358,33 @@ TICK_IMPL() {
         }
         m.pending = memory_stall;
     }
-    memory.setnext(m);
+    if (mem_access) memory.setnext(m);
 
-    CoreSystemIn action{};
-    action.irq = irq;
-    action.fault = ex_stage.valid && !irq ? (ex_stage.error ? ex_stage.error_code : phys.fault) : 0;
-    action.system = active && ex_stage.system;
-    action.pc = ex_stage.valid ? ex_stage.pc : id_stage.valid ? id_stage.pc :
-                if_stage.valid ? if_stage.pc : fetch_pc.get();
-    action.inst = ex_stage.inst;
-    action.raw = ex_stage.inst;
-    action.value = phys.fault ? ex_stage.mem_addr : ex_stage.error_value;
-    action.source = ex_stage.source;
-    action.pins = pins;
-    action.cycles = cycle_count.get() + 1;
-    action.retired = instret_count.get() + uint64_t(wb_stage.valid);
-    action.time = clock_time.get() + 1;
-    action.fcsr = fcsr.get();
+    // Ordinary instructions only advance counters. Invoke the privilege
+    // unit at an actual system instruction or a precise trap boundary.
     CoreSystemOut out{};
-    system_step(p, action, out);
+    out.cycles = cycle_count.get() + 1;
+    out.retired = instret_count.get() + uint64_t(wb_stage.valid);
+    out.fcsr = fcsr.get();
+    uint64_t ticks = clock_time.get() + 1;
+    if (irq || (ex_stage.valid && (ex_stage.error || phys.fault || ex_stage.system))) {
+        CoreSystemIn action{};
+        action.irq = irq;
+        action.fault = ex_stage.valid && !irq ? (ex_stage.error ? ex_stage.error_code : phys.fault) : 0;
+        action.system = active && ex_stage.system;
+        action.pc = ex_stage.valid ? ex_stage.pc : id_stage.valid ? id_stage.pc :
+                    if_stage.valid ? if_stage.pc : fetch_pc.get();
+        action.inst = ex_stage.inst;
+        action.raw = ex_stage.inst;
+        action.value = phys.fault ? ex_stage.mem_addr : ex_stage.error_value;
+        action.source = ex_stage.source;
+        action.pins = pins;
+        action.cycles = out.cycles;
+        action.retired = out.retired;
+        action.time = ticks;
+        action.fcsr = out.fcsr;
+        system_step(p, action, out);
+    } else out.state = p;
     bool transfer = active && !memory_stall && !out.fault;
     if (transfer) {
         if (ex_stage.system) wb_data = out.result;
@@ -379,7 +392,7 @@ TICK_IMPL() {
         if (ex_stage.writes_frd || ex_stage.fflags) out.state.status |= 0x6000;
     }
     csrs.setnext(out.state);
-    clock_time.setnext(action.time);
+    clock_time.setnext(ticks);
     cycle_count.setnext(out.cycles);
     instret_count.setnext(out.retired);
     fcsr.setnext(out.fcsr);
@@ -407,14 +420,14 @@ TICK_IMPL() {
     bool start_mul = false, start_div = false;
     const CoreDecodedInst &d = id_stage.dec;
     uint8_t frm = out.fcsr >> 5;
-    bool fp_disabled = (d.is_fpu || d.is_float_mem) && !(out.state.status & 0x6000);
-    bool bad_rm = d.is_fpu && ((d.inst >> 12) & 7) == FP_RM_DYN && frm > FP_RM_RMM;
     bool id_consumed = id_stage.valid && !memory_stall && !redirect;
     bool waiting = math_wait.get() && !redirect;
     uint8_t remaining = math_remaining.get();
     bool branch_redirect = redirect;
     CoreExMemStage issued = core_exmem_invalid();
     if (id_consumed) {
+        bool fp_disabled = (d.is_fpu || d.is_float_mem) && !(out.state.status & 0x6000);
+        bool bad_rm = d.is_fpu && ((d.inst >> 12) & 7) == FP_RM_DYN && frm > FP_RM_RMM;
         issued = core_execute(id_stage, lhs, d.use_frs2 ? frs2 : rhs, fp_disabled || bad_rm);
         if (!issued.error && (d.is_muldiv || d.is_fpu)) {
             bool mul = d.muldiv_op <= CORE_MDU_MULHU;
@@ -432,14 +445,11 @@ TICK_IMPL() {
             }
         }
         if (!issued.error && id_consumed) {
-            bool control = d.is_branch || d.is_jal || d.is_jalr;
-            bool taken = d.is_jal || d.is_jalr || (d.is_branch && branch_taken(d.branch_op, lhs, rhs));
-            uint64_t target = d.is_jalr ? (lhs + d.imm) & ~1ULL : id_stage.pc + d.imm;
-            uint64_t sequential = id_stage.pc + ((id_stage.raw & 3) == 3 ? 4 : 2);
-            actual_next_pc = taken ? target : sequential;
-            // Also repair a stale BTB hit on a non-control instruction.
-            branch_redirect = actual_next_pc != id_stage.predicted_next_pc;
-            if (control) {
+            actual_next_pc = id_stage.pc + ((id_stage.raw & 3) == 3 ? 4 : 2);
+            if (d.is_branch || d.is_jal || d.is_jalr) {
+                bool taken = !d.is_branch || branch_taken(d.branch_op, lhs, rhs);
+                uint64_t target = d.is_jalr ? (lhs + d.imm) & ~1ULL : id_stage.pc + d.imm;
+                if (taken) actual_next_pc = target;
                 BranchUpdate u{};
                 u.pc = id_stage.pc;
                 u.target = target;
@@ -450,6 +460,8 @@ TICK_IMPL() {
                 u.taken = taken;
                 update_branch(true, u);
             }
+            // Also repair a stale BTB hit on a non-control instruction.
+            branch_redirect = actual_next_pc != id_stage.predicted_next_pc;
         }
     }
     // Only one instruction can own EX. The shared MDU's ROB tag is unused here.
@@ -462,26 +474,26 @@ TICK_IMPL() {
     else if (id_consumed) ex_mem.setnext(issued);
     else ex_mem.setnext(core_exmem_invalid());
 
-    // ID uses the decoded instruction for both hazard detection and capture.
-    CoreDecodedInst decoded{};
-    if (if_stage.valid) {
-        decoded = core_decode((if_stage.inst & 3) == 3 ? if_stage.inst : expand_c(if_stage.inst));
-    }
-    bool integer_load_use = id_stage.valid && id_stage.dec.legal && (id_stage.dec.is_load || core_atomic_op(id_stage.dec)) &&
-                            id_stage.dec.writes_rd && id_stage.dec.rd != 0U &&
-                            ((decoded.use_rs1 && decoded.rs1 == id_stage.dec.rd) ||
-                             (decoded.use_rs2 && decoded.rs2 == id_stage.dec.rd));
-    bool float_load_use = id_stage.valid && id_stage.dec.legal && id_stage.dec.is_load &&
-                          id_stage.dec.writes_frd &&
-                          ((decoded.use_frs1 && decoded.rs1 == id_stage.dec.rd) ||
-                           (decoded.use_frs2 && decoded.rs2 == id_stage.dec.rd) ||
-                           (decoded.use_frs3 && decoded.frs3 == id_stage.dec.rd));
-    bool load_use_hazard = integer_load_use || float_load_use;
-    bool id_slot_free = !(id_stage.valid && !id_consumed);
-    bool id_captures = !memory_stall && !branch_redirect && id_slot_free &&
-                       if_stage.valid && !load_use_hazard;
+    // Decode the queue head only when ID can advance. During stalls the
+    // existing operands still need forwarding from older instructions.
     bool issue_fetch = !branch_redirect && if_id.enqready();
-    if (id_captures) if_id.deqnext();
+    bool id_captures = !branch_redirect && !memory_stall &&
+                       (!id_stage.valid || id_consumed) && if_stage.valid;
+    CoreDecodedInst decoded{};
+    if (id_captures) {
+        decoded = core_decode((if_stage.inst & 3) == 3 ? if_stage.inst : expand_c(if_stage.inst));
+        bool integer_load_use = id_stage.valid && id_stage.dec.legal && (id_stage.dec.is_load || core_atomic_op(id_stage.dec)) &&
+                                id_stage.dec.writes_rd && id_stage.dec.rd != 0U &&
+                                ((decoded.use_rs1 && decoded.rs1 == id_stage.dec.rd) ||
+                                 (decoded.use_rs2 && decoded.rs2 == id_stage.dec.rd));
+        bool float_load_use = id_stage.valid && id_stage.dec.legal && id_stage.dec.is_load &&
+                              id_stage.dec.writes_frd &&
+                              ((decoded.use_frs1 && decoded.rs1 == id_stage.dec.rd) ||
+                               (decoded.use_frs2 && decoded.rs2 == id_stage.dec.rd) ||
+                               (decoded.use_frs3 && decoded.frs3 == id_stage.dec.rd));
+        id_captures = !integer_load_use && !float_load_use;
+        if (id_captures) if_id.deqnext();
+    }
 
     if (branch_redirect) {
         id_ex.setnext(core_idex_invalid());
@@ -503,11 +515,11 @@ TICK_IMPL() {
         captured.pc = if_stage.pc;
         captured.predicted_next_pc = if_stage.predicted_next_pc;
         captured.prediction_hit = if_stage.prediction_hit;
-        captured.rs1_value = (decoded.rs1 == 0U) ? 0ULL : regfile[decoded.rs1];
-        captured.rs2_value = (decoded.rs2 == 0U) ? 0ULL : regfile[decoded.rs2];
-        captured.frs1_value = fp_regfile[decoded.rs1];
-        captured.frs2_value = fp_regfile[decoded.rs2];
-        captured.frs3_value = fp_regfile[decoded.frs3];
+        if (decoded.use_rs1 && decoded.rs1 != 0) captured.rs1_value = regfile[decoded.rs1];
+        if (decoded.use_rs2 && decoded.rs2 != 0) captured.rs2_value = regfile[decoded.rs2];
+        if (decoded.use_frs1) captured.frs1_value = fp_regfile[decoded.rs1];
+        if (decoded.use_frs2) captured.frs2_value = fp_regfile[decoded.rs2];
+        if (decoded.use_frs3) captured.frs3_value = fp_regfile[decoded.frs3];
         if (wb_stage.valid && wb_stage.writes_rd && wb_stage.rd != 0U) {
             if (decoded.use_rs1 && decoded.rs1 == wb_stage.rd) captured.rs1_value = wb_stage.wb_data;
             if (decoded.use_rs2 && decoded.rs2 == wb_stage.rd) captured.rs2_value = wb_stage.wb_data;
@@ -526,9 +538,12 @@ TICK_IMPL() {
     // Fetch aligned words. A 32-bit instruction starting in the upper half
     // needs a second access with its own translation and fault address.
     uint32_t half = split_fetch.get();
-    CoreTranslate code = core_translation(out.state, true);
-    code.valid = issue_fetch;
-    code.va = fetch_pc.get() + (half ? 2 : 0);
+    CoreTranslate code{};
+    if (issue_fetch) {
+        code = core_translation(out.state, true);
+        code.valid = true;
+        code.va = fetch_pc.get() + (half ? 2 : 0);
+    }
     CorePhysical instruction{};
     translate_instruction(code, instruction);
     if (branch_redirect) {

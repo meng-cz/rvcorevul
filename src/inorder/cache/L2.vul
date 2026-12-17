@@ -117,10 +117,10 @@ SERVICE(probe_ipte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data) {
     hit = false;
     data = 0;
     for (uint32_t way = 0; way < CACHE_L2_WAYS; ++way) {
-        CacheEntry entry = entries[base + way];
-        if (entry.valid && entry.address == line) {
+        uint32_t index = base + way;
+        if (entries[index].valid && entries[index].address == line) {
             hit = true;
-            data = entry.line;
+            data = entries[index].line;
         }
     }
 }
@@ -131,10 +131,10 @@ SERVICE(probe_dpte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data) {
     hit = false;
     data = 0;
     for (uint32_t way = 0; way < CACHE_L2_WAYS; ++way) {
-        CacheEntry entry = entries[base + way];
-        if (entry.valid && entry.address == line) {
+        uint32_t index = base + way;
+        if (entries[index].valid && entries[index].address == line) {
             hit = true;
-            data = entry.line;
+            data = entries[index].line;
         }
     }
 }
@@ -204,8 +204,7 @@ TICK_IMPL() {
             wait_cycles.setnext(wait_cycles.get() - 1U);
         } else {
             bool writeback = cache_phase_is(current, CachePhase::RequestWriteback);
-            uint32_t victim_slot = slot.get();
-            uint64_t target = writeback ? entries[victim_slot].address : active_request.get().address;
+            uint64_t target = writeback ? entries[slot.get()].address : active_request.get().address;
             if (lower_request(target, writeback)) {
                 beat_index.setnext(0);
                 if (writeback) {

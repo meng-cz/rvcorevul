@@ -34,8 +34,8 @@ inline void execute(OooEntry &e) {
         e.done = false;
     } else if (ooo_control(d)) {
         e.taken = !d.is_branch || branch_taken(d.branch_op, a, b);
-        uint64_t target = d.is_jalr ? (a + d.imm) & ~1ULL : e.op.pc + d.imm;
-        e.actual = e.taken ? target : e.op.fallthrough;
+        e.actual = e.op.fallthrough;
+        if (e.taken) e.actual = d.is_jalr ? (a + d.imm) & ~1ULL : e.op.pc + d.imm;
         e.result = e.op.fallthrough;
     } else if (d.is_lui) e.result = d.imm;
     else if (d.is_auipc) e.result = e.op.pc + d.imm;
@@ -63,8 +63,8 @@ SERVICE(collect, RESP(OooWritebacks) ready) {
     OooWritebacks out{};
     out.mul_ready = product_ready();
     out.div_ready = quotient_ready();
-    out.product = product_result();
-    out.quotient = quotient_result();
+    if (out.mul_ready) out.product = product_result();
+    if (out.div_ready) out.quotient = quotient_result();
     out.fp_busy = fp_busy();
     if (out.fp_busy) {
         out.floating.ticket = fp_owner.get();

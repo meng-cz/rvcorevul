@@ -234,12 +234,14 @@ SERVICE(arith_in,
     ARG(FpuArithRequest) request) {
     a_q.setnext(request.a);
     b_q.setnext(request.b);
-    c_q.setnext(request.c);
     class_q.setnext(request.arith_class);
     d_q.setnext(request.is_double);
     rm_q.setnext(request.rm);
-    neg_product_q.setnext(request.negate_product);
-    neg_c_q.setnext(request.negate_c);
+    if (request.arith_class == 3U) {
+        c_q.setnext(request.c);
+        neg_product_q.setnext(request.negate_product);
+        neg_c_q.setnext(request.negate_c);
+    }
     subtract_q.setnext(request.arith_class == 1U);
 
     if (request.arith_class == 2U) state.setnext<0>(FpuArithState::FPUA_MUL_PRODUCT);
@@ -264,11 +266,6 @@ SERVICE(arith_out,
                                    c_q.get().sign != neg_c_q)),
     RESP(FpuArithResult) result) {
     FpuArithState st = state.get();
-    bool b_sign = b_q.get().sign != subtract_q;
-    uint64_t b_raw = b_q.get().raw ^ (subtract_q ?
-        (d_q ? 0x8000000000000000ULL : 0x0000000080000000ULL) : 0ULL);
-    bool mul_sign = a_q.get().sign != b_q.get().sign;
-    int32_t mul_scale = a_q.get().exponent + b_q.get().exponent - (d_q ? 104 : 46);
     uint64_t special_value = 0;
     uint8_t special_flags = 0;
     if (fpuarith_state_is(st, FpuArithState::FPUA_ADD_SUM5)) {
@@ -286,6 +283,8 @@ SERVICE(arith_out,
         result.magnitude = add_sum_value;
         result.scale = ((scale_a >= scale_b) ? scale_a : scale_b) - 128;
     } else if (fpuarith_state_is(st, FpuArithState::FPUA_MUL_DONE)) {
+        bool mul_sign = a_q.get().sign != b_q.get().sign;
+        int32_t mul_scale = a_q.get().exponent + b_q.get().exponent - (d_q ? 104 : 46);
         result.direct = false;
         result.value = 0;
         result.flags = 0;
@@ -304,6 +303,9 @@ SERVICE(arith_out,
         result.magnitude = fma_sum_value;
         result.scale = fma_round_scale_q;
     } else if (fpuarith_state_is(st, FpuArithState::FPUA_ADD_PREP)) {
+        bool b_sign = b_q.get().sign != subtract_q;
+        uint64_t b_raw = b_q.get().raw ^ (subtract_q ?
+            (d_q ? 0x8000000000000000ULL : 0x0000000080000000ULL) : 0ULL);
         fpuarith_add_special(a_q.get(), b_q.get(), b_sign, b_raw, d_q, rm_q,
                              special_value, special_flags);
         result.direct = true;
@@ -313,6 +315,8 @@ SERVICE(arith_out,
         result.magnitude = 0;
         result.scale = 0;
     } else if (fpuarith_state_is(st, FpuArithState::FPUA_MUL_PRODUCT)) {
+        bool mul_sign = a_q.get().sign != b_q.get().sign;
+        int32_t mul_scale = a_q.get().exponent + b_q.get().exponent - (d_q ? 104 : 46);
         fpuarith_mul_special(a_q.get(), b_q.get(), mul_sign, d_q,
                              special_value, special_flags);
         result.direct = true;
@@ -344,6 +348,8 @@ SERVICE(arith_out,
 }
 
 TICK_IMPL() {
+    // The previous launch was cleared in MUL_WAIT, before returning idle.
+    if (fpuarith_state_is(state.get(), FpuArithState::FPUA_IDLE)) return;
     bool launch = false;
     bool add_op_add = add_sum_sel_q.get() == 0U;
     bool add_op_ab = add_sum_sel_q.get() == 1U;
@@ -354,11 +360,7 @@ TICK_IMPL() {
     // the reference's per-state part-selects.  Each arm updates only the
     // segment (or carry / state) it owns and writes it directly, so every
     // segment keeps its own write condition.
-    if (fpuarith_state_is(state.get(), FpuArithState::FPUA_IDLE)) {
-        // arith_in latches the request and enters the first pipeline state.
-    }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_ADD_PREP)) {
+    if (fpuarith_state_is(state.get(), FpuArithState::FPUA_ADD_PREP)) {
         // Subtract flips the sign of the second operand, as in the reference.
         bool add_b_sign = b_q.get().sign != subtract_q;
         if (!fpuarith_add_is_special(a_q.get(), b_q.get(), add_b_sign)) {

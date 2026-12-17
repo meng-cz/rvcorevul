@@ -51,7 +51,7 @@ STRUCT(Counters) {
 HELPER() {
 inline OooSource wake(OooSource src, const Window &w) {
     uint32_t index = ooo_slot(src.tag - 1U);
-    if (src.tag != 0 && w.slots[index].done) {
+    if (w.slots[index].done) {
         src.value = w.slots[index].result;
         src.tag = 0;
     }
@@ -74,24 +74,29 @@ inline OooMemoryWindow memory_view(const Window &w, uint8_t irq) {
     window.head = w.head;
     window.tail = w.tail;
     for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
-        OooEntry e = w.slots[i];
-        const auto d = e.op.dec;
-        OooMemoryOp op{};
-        op.address = e.address;
-        op.data = e.b.value;
-        op.width = d.mem_width;
-        op.kind = d.inst >> 27;
-        op.load = d.is_load;
-        op.store = d.is_store;
-        op.atomic = core_atomic_op(d);
-        op.barrier = d.is_fence || e.fault != 0 || irq != 0;
-        op.address_ready = e.issued && !e.translate;
-        op.translate = e.translate;
-        op.data_ready = e.b.tag == 0;
-        op.sent = e.sent || e.done;
-        op.zero_extend = d.mem_unsigned;
-        op.fp = d.is_float_mem;
-        window.ops[i] = op;
+        // A coherent cache only consumes the head. Younger entries
+        // matter there only while their addresses are being translated.
+        const auto &e = w.slots[i];
+        uint32_t age = ooo_slot(i - w.head);
+        if (age < w.tail - w.head && (!COHERENT || age == 0 || e.translate)) {
+            const auto d = e.op.dec;
+            OooMemoryOp op{};
+            op.address = e.address;
+            op.data = e.b.value;
+            op.width = d.mem_width;
+            op.kind = d.inst >> 27;
+            op.load = d.is_load;
+            op.store = d.is_store;
+            op.atomic = core_atomic_op(d);
+            op.barrier = d.is_fence || e.fault != 0 || irq != 0;
+            op.address_ready = e.issued && !e.translate;
+            op.translate = e.translate;
+            op.data_ready = e.b.tag == 0;
+            op.sent = e.sent || e.done;
+            op.zero_extend = d.mem_unsigned;
+            op.fp = d.is_float_mem;
+            window.ops[i] = op;
+        }
     }
     return window;
 }
@@ -99,14 +104,16 @@ inline OooMemoryWindow memory_view(const Window &w, uint8_t irq) {
 inline OooCandidates issue_view(const Window &w) {
     OooCandidates candidates{};
     for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
-        const auto d = w.slots[i].op.dec;
-        candidates[i].issued = w.slots[i].issued;
-        candidates[i].waiting = (w.slots[i].a.tag | w.slots[i].c.tag) != 0 ||
-                                (!d.is_store && w.slots[i].b.tag != 0);
-        candidates[i].barrier = d.is_system || d.is_fence;
-        candidates[i].floating = d.is_fpu;
-        candidates[i].product = d.is_muldiv && d.muldiv_op <= CORE_MDU_MULHU;
-        candidates[i].quotient = d.is_muldiv && d.muldiv_op > CORE_MDU_MULHU;
+        if (ooo_slot(i - w.head) < w.tail - w.head) {
+            const auto d = w.slots[i].op.dec;
+            candidates[i].issued = w.slots[i].issued;
+            candidates[i].waiting = (w.slots[i].a.tag | w.slots[i].c.tag) != 0 ||
+                                    (!d.is_store && w.slots[i].b.tag != 0);
+            candidates[i].barrier = d.is_system || d.is_fence;
+            candidates[i].floating = d.is_fpu;
+            candidates[i].product = d.is_muldiv && d.muldiv_op <= CORE_MDU_MULHU;
+            candidates[i].quotient = d.is_muldiv && d.muldiv_op > CORE_MDU_MULHU;
+        }
     }
     return candidates;
 }
@@ -236,12 +243,6 @@ SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
         if (!physical.fault) w.slots[index].address = physical.pa;
     }
 
-    // Read the previous producers before retirement can recycle their slots.
-    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
-        w.slots[i].a = wake(w.slots[i].a, w);
-        w.slots[i].b = wake(w.slots[i].b, w);
-        w.slots[i].c = wake(w.slots[i].c, w);
-    }
     OooRegWrite write0{}, write1{};
     for (uint32_t lane = 0; lane < 2; ++lane) {
         if (lane >= commit.retired) break;
@@ -257,11 +258,24 @@ SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
         w.head = w.tail;
     }
 
+    // Resolve only live consumers, before rename can recycle a slot.
+    // Retired producers are still readable here, including on wraparound.
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        if (ooo_slot(i - w.head) < w.tail - w.head) {
+            if (w.slots[i].a.tag) w.slots[i].a = wake(w.slots[i].a, w);
+            if (w.slots[i].b.tag) w.slots[i].b = wake(w.slots[i].b, w);
+            if (w.slots[i].c.tag) w.slots[i].c = wake(w.slots[i].c, w);
+        }
+    }
+
     // On a flush the window is empty. Still drive both pipeline valid bits
     // so that old operations advance and a new bubble enters each pipe.
     OooSelection picks{};
-    OooCandidates candidates = issue_view(w);
-    select_pair(candidates, w.head, w.tail - w.head, wb.fp_busy, picks);
+    picks.fp_used = wb.fp_busy;
+    if (w.head != w.tail) {
+        OooCandidates candidates = issue_view(w);
+        select_pair(candidates, w.head, w.tail - w.head, wb.fp_busy, picks);
+    }
     OooLaneResult older{}, younger{};
     bool paged = data.mode != 3 && (data.satp >> 60) != 0;
     uint32_t i0 = ooo_slot(picks.older);
@@ -278,7 +292,8 @@ SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
     // Rename after issue. A pair either enters together or stays queued.
     bool take = !commit.redirect && queued && w.tail - w.head + 1 + pending.pair <= OOO_ROB_SIZE;
     OooEntry a{}, b{};
-    rename_step(write0, write1, commit.redirect, w.tail, take, pending, a, b);
+    if (write0.dst || write1.dst || commit.redirect || take)
+        rename_step(write0, write1, commit.redirect, w.tail, take, pending, a, b);
     if (take) {
         w.slots[ooo_slot(w.tail)] = a;
         ++w.tail;

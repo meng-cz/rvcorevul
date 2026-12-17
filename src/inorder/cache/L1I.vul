@@ -104,13 +104,16 @@ TICK_IMPL() {
             wait_cycles.setnext(wait_cycles.get() - 1U);
             return;
         }
-        bool hit = false;
-        CacheLine dirty = 0;
-        probe_instruction(address.get(), hit, dirty);
-        CacheLine line = hit ? dirty : buffer.get();
-        if (fetch_generation.get() == generation.get())
+        // A generation mismatch also prevents Ready from returning this
+        // instruction. Preserve the refill timing but skip the snoop.
+        if (fetch_generation.get() == generation.get()) {
+            bool hit = false;
+            CacheLine dirty = 0;
+            probe_instruction(address.get(), hit, dirty);
+            CacheLine line = hit ? dirty : buffer.get();
             lines.writenext<0>(cache_line_base(address.get()), line);
-        instruction.setnext(static_cast<uint32_t>(cache_read_word(line, address.get())));
+            instruction.setnext(static_cast<uint32_t>(cache_read_word(line, address.get())));
+        }
         refills.setnext(refills + 1ULL);
         phase.setnext(CachePhase::Ready);
     }

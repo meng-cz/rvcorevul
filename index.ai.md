@@ -12,7 +12,7 @@
 |---|---|---|
 | [header.uh](src/header.uh) | 定义流水级、ROB、CSR、地址翻译和缓存事务类型。提供 `expand_c`、`core_decode`、整数运算、浮点解包、字节合并和 AMO 函数 | 通过两核的译码、执行及访存测试覆盖 |
 | [MDU.vul](src/common/MDU.vul) | 乘法和除法分别使用 3 拍和 12 拍 `PIPELINE`，结果携带请求序号 | [MDUMain.utb](test/inorder/MDUMain.utb) 检查随机与边界值、响应延迟。[MulDivMain.utb](test/ooo/MulDivMain.utb) 检查连续发射、气泡、序号和复位 |
-| [FPU.vul](src/common/FPU.vul) | 处理浮点指令分类、转换、舍入、封装和异常标志，调度下面两个子单元 | [FPUMain.utb](test/fpu/FPUMain.utb) 检查单、双精度结果、舍入模式、标志和握手延迟 |
+| [FPU.vul](src/common/FPU.vul) | 按操作类型解包源操作数并调度子单元。直接返回的结果跳过宽位规格化与舍入计算，保持原有响应拍数 | [FPUMain.utb](test/fpu/FPUMain.utb) 检查单、双精度结果、舍入模式、标志和握手延迟 |
 | [FPUArithmetic.vul](src/common/FPUArithmetic.vul) | 加减、乘法与融合乘加。三级流水线计算 53×53 位有效数乘积，保留全部 106 位供后续运算 | [ArithMain.utb](test/ooo/ArithMain.utb) 检查未舍入结果、融合符号、特殊值和响应保持 |
 | [FPDivSqrt.vul](src/common/FPDivSqrt.vul) | 迭代执行浮点除法和平方根 | [DivSqrtMain.utb](test/ooo/DivSqrtMain.utb) 检查 64 步迭代、规格化、粘滞位、忙碌和复位 |
 | [PageWalker.vul](src/common/PageWalker.vul) | 支持 Bare、Sv39、Sv48，检查地址、叶子权限、大页对齐和 A/D 位 | [WalkerMain.utb](test/ooo/WalkerMain.utb) 检查 PTE 地址、取消重启、SUM、MXR、大页和访问故障 |
@@ -31,7 +31,7 @@
 ### 流水级与异常边界
 
 1. IF 和 ID 之间用两项 `QUEUE` 暂存取指结果。队列有空间时，EX 或 MEM 等待期间仍可继续取指。ID 接收时弹出一项，分支、异常和中断重定向清空队列。IF 用指令侧 PageWalker 翻译半字对齐的 PC。物理取指接口仍按 4 字节对齐。若 32 位指令从高半字开始，先保存低 16 位，再翻译和读取下一半。第二次访问故障时，xepc 指向原指令，xtval 指向 PC+2。重定向清空暂存的半字。
-2. ID 用 `header.uh` 的 `expand_c` 和 `core_decode` 处理 RV64GC，同时保留指令原码。检查整数与浮点加载依赖，LR、SC 和 AMO 的目的寄存器也需要等待访存结果。
+2. ID 能接收有效指令时才用 `header.uh` 的 `expand_c` 和 `core_decode` 处理 RV64GC，同时保留指令原码。检查整数与浮点加载依赖，LR、SC 和 AMO 的目的寄存器也需要等待访存结果。
 3. EX 计算地址和跳转目标，按原指令长度生成链接地址，训练分支预测器。MDU 和 FPU 分别实例化。顺序核一次等待一条长延迟指令，冲刷后丢弃未完成指令的返回值。
 4. MEM 用数据侧 PageWalker 检查访问权限。发起阻塞访问后保持物理地址，AMO 的读与写之间禁止插入中断。LR/SC 按物理地址和宽度检查保留。单核路径假设独占内存，集群模式由 CoherentCache 统一管理保留。
 5. WB 写回上一条不可撤销的结果。MEM 到 WB 的边界调用 Privilege 处理 CSR、异常、中断和返回。重定向优先于年轻指令发射，异常指令不写回。
@@ -106,11 +106,11 @@
 
 1. 顶层读取当前队首取指包。后端先收集长延迟结果，再处理访存事件。返回结果按完整序号检查是否仍属于当前窗口。
 2. 退休逻辑检查连续的队首指令。ROB 为空时，中断的恢复地址取自最老的排队指令，队列也为空时使用取指 PC。
-3. 后端在回收槽位前唤醒消费者。重定向清空年轻指令，保留已退休写入。发射器只查看仍在窗口内的指令。
+3. 退休推进头指针，重定向清空年轻指令。后端只唤醒剩余窗口中带依赖标签的源操作数，此时旧生产者槽位仍可读。发射器遇到屏障、窗口末尾或已选满两条时结束扫描。
 4. 重命名先写入退休结果，再按包内顺序分配新映射。空间不足时整包保留。新入窗口的指令从下一拍起参与发射。
 5. 顶层按后端决定清空或弹出取指队列，把训练和恢复信息传给前端。重定向当拍禁止取入新包。
 
-单核 LSU 使用多端口 `QUEUE` 保存已提交的写入。`front(used)` 按年龄提供最多四条记录用于转发。每拍最多排出和插入各一条。入队就绪信号反映周期开始时的空间，因此第五个物理槽用于接纳满队列排出当拍的新写入，逻辑容量仍为四条。
+单核 LSU 每拍检查迟到响应，选出可投机的加载后才扫描旁路数据。使用多端口 `QUEUE` 保存已提交的写入。`front(used)` 按年龄提供最多四条记录用于转发。每拍最多排出和插入各一条。入队就绪信号反映周期开始时的空间，因此第五个物理槽用于接纳满队列排出当拍的新写入，逻辑容量仍为四条。
 
 ## 多核一致性缓存
 
@@ -118,7 +118,7 @@
 |---|---|
 | [InOrderCluster.vul](src/cache/InOrderCluster.vul) | 实例化 `HARTS` 个 CorePipeline。IF 按 4 字节对齐取指，MEM 等待单笔数据请求完成 |
 | [OooCluster.vul](src/cache/OooCluster.vul) | 实例化 `HARTS` 个 CoreOOO。前端在行末拆分取指，数据侧绕过单核异步 LSU |
-| [CoherentCache.vul](src/cache/CoherentCache.vul) | 每个 hart 持有独立的 L1I、L1D 和 LR 保留记录。轮询仲裁每拍至多处理一笔取指缺失或数据请求 |
+| [CoherentCache.vul](src/cache/CoherentCache.vul) | 每个 hart 持有独立的 L1I、L1D 和 LR 保留记录。轮询仲裁每拍至多处理一笔取指缺失或数据请求。读命中不回写缓存行，写入时检查匹配的副本和保留记录 |
 | [SharedL2.vul](src/cache/SharedL2.vul) | 双读双写 `MAP` 用物理行地址查找数据。端口 0 回填，端口 1 更新整行并写直达。同拍写同一行时端口 1 优先，替换只计一次 |
 
 ### 端口约定

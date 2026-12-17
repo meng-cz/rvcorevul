@@ -46,8 +46,10 @@ SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
             ev.completed = done;
             ev.ticket = window.head;
             ev.drained = done;
-            ev.value = core_load_extend(result, head.width, head.zero_extend);
-            if (head.fp && head.width == 4) ev.value |= 0xffffffff00000000ULL;
+            if (done) {
+                ev.value = core_load_extend(result, head.width, head.zero_extend);
+                if (head.fp && head.width == 4) ev.value |= 0xffffffff00000000ULL;
+            }
         }
         events = ev;
     } else memory_step(window, events);
@@ -55,9 +57,10 @@ SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
     // virtual address in parallel, using modular ages across ticket wrap.
     uint32_t walk_age = OOO_ROB_SIZE;
     for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
-        uint32_t age = ooo_slot(i - window.head);
-        if (window.ops[i].translate && age < window.tail - window.head && age < walk_age)
-            walk_age = age;
+        if (window.ops[i].translate) {
+            uint32_t age = ooo_slot(i - window.head);
+            if (age < window.tail - window.head && age < walk_age) walk_age = age;
+        }
     }
     uint32_t i = ooo_slot(window.head + walk_age);
     const auto mem = window.ops[i];

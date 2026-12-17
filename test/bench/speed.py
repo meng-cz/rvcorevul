@@ -16,7 +16,6 @@ sys.path.insert(0, str(ROOT / "test/cache"))
 from regress import image, validate, require
 
 CONFIGS = ("inorder", "ooo", "inorder-2", "ooo-2")
-PATHS = ("sim", "rtl")
 TIMING = re.compile(r"^TIMING cycles=(\d+) ns=(\d+)$", re.M)
 
 
@@ -54,12 +53,17 @@ def benchmark(config, args, tmp):
     modes = "M" if single else "MM"
     binary = image(tmp, args.cross, modes, args.rounds, 0, benchmark=True)
     reference = None
-    times = {path: [] for path in PATHS}
+    other = "baseline" if args.baseline_dir else "rtl"
+    paths = ("sim", other)
+    times = {path: [] for path in paths}
     for trial in range(args.samples + 1):
         # First pair warms each executable and checks its signature. Alternate
         # ordering to avoid consistently giving one path the first run.
-        for path in (PATHS if trial % 2 == 0 else PATHS[::-1]):
-            exe = ROOT / "build/bench" / config / path / "test"
+        for path in (paths if trial % 2 == 0 else paths[::-1]):
+            if path == "baseline":
+                exe = args.baseline_dir / config / "sim/test"
+            else:
+                exe = args.bench_dir / config / path / "test"
             cycles, ns, ram, report = measure(exe, binary, modes, args.rounds, tmp)
             if reference is None:
                 reference = cycles, ram, report
@@ -73,11 +77,13 @@ def benchmark(config, args, tmp):
                 times[path].append(ns)
     median = {path: statistics.median(values) for path, values in times.items()}
     khz = {path: cycles * 1e6 / value for path, value in median.items()}
-    ratio = median["rtl"] / median["sim"]
-    print(f"{config:12} {cycles:8} {khz['sim']:13.2f} {khz['rtl']:13.2f} {ratio:9.2f}x", flush=True)
-    return dict(cycles=cycles, samples_ns=times, median_ns=median, kcycles_s=khz,
-                sim_over_rtl=ratio, image_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                ram_sha256=hashlib.sha256(ram).hexdigest(), report=report.splitlines())
+    ratio = median[other] / median["sim"]
+    print(f"{config:12} {cycles:8} {khz['sim']:13.2f} {khz[other]:13.2f} {ratio:9.2f}x", flush=True)
+    result = dict(cycles=cycles, samples_ns=times, median_ns=median, kcycles_s=khz,
+                  image_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  ram_sha256=hashlib.sha256(ram).hexdigest(), report=report.splitlines())
+    result["sim_over_" + other] = ratio
+    return result
 
 
 def main():
@@ -87,19 +93,28 @@ def main():
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=256)
     parser.add_argument("--config", choices=CONFIGS, action="append")
-    parser.add_argument("--output", type=Path, default=ROOT / "build/bench/results.json")
+    parser.add_argument("--bench-dir", type=Path, default=ROOT / "build/bench")
+    parser.add_argument("--baseline-dir", type=Path,
+                        help="compare with an earlier simgen build in DIR instead of RTL")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.samples < 1 or not 1 <= args.rounds <= 1024:
         parser.error("expected positive samples and 1..1024 rounds")
     if args.cpu is not None:
         os.sched_setaffinity(0, {args.cpu})
     results = {}
-    print("target         cycles   sim kcyc/s    RTL kcyc/s    sim/RTL", flush=True)
+    if args.baseline_dir:
+        if args.baseline_dir.resolve() == args.bench_dir.resolve():
+            parser.error("baseline and current build directories must be different")
+        print("target         cycles   sim kcyc/s   base kcyc/s   sim/base", flush=True)
+    else:
+        print("target         cycles   sim kcyc/s    RTL kcyc/s    sim/RTL", flush=True)
     for config in args.config or CONFIGS:
         with tempfile.TemporaryDirectory(prefix="rvbench-") as directory:
             results[config] = benchmark(config, args, Path(directory))
-    args.output.write_text(json.dumps(dict(cpu=args.cpu, rounds=args.rounds,
-                                           results=results), indent=2) + "\n")
+    output = args.output or args.bench_dir / ("comparison.json" if args.baseline_dir else "results.json")
+    summary = dict(cpu=args.cpu, rounds=args.rounds, results=results)
+    output.write_text(json.dumps(summary, indent=2) + "\n")
 
 
 if __name__ == "__main__":

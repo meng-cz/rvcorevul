@@ -249,8 +249,8 @@ SERVICE(step, ARG(OooControl) fetch, ARG(OooTraining) update,
         spec = arch;
         ++count.recoveries;
     }
-    committed.setnext(arch);
-    speculative.setnext(spec);
-    chooser.setnext(preference);
-    counters.setnext(count);
+    if (op.valid) committed.setnext(arch);
+    if (recover || fetch.valid) speculative.setnext(spec);
+    if (ENABLE_TAGE && op.valid && op.conditional) chooser.setnext(preference);
+    if (op.valid || recover) counters.setnext(count);
 }

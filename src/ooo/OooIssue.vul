@@ -14,12 +14,11 @@ SERVICE(select_pair, ARG(OooCandidates) candidates, ARG(uint64_t) head, ARG(uint
     out.fp_used = fp_busy;
     bool skipped = false;
     bool mul_used = false, div_used = false;
-    bool blocked = false;
     for (uint32_t age = 0; age < OOO_ROB_SIZE; ++age) {
+        if (age >= used || out.issued == 2) break;
         uint64_t t = head + age;
         OooCandidate c = candidates[ooo_slot(t)];
-        bool eligible = !blocked && age < used && out.issued < 2 &&
-                        !c.issued && (!c.barrier || age == 0);
+        bool eligible = !c.issued && (!c.barrier || age == 0);
         bool busy = c.waiting || (c.floating && out.fp_used) ||
                     (c.product && mul_used) || (c.quotient && div_used);
         if (eligible && !busy) {
@@ -32,7 +31,7 @@ SERVICE(select_pair, ARG(OooCandidates) candidates, ARG(uint64_t) head, ARG(uint
             div_used = div_used || c.quotient;
         }
         skipped = skipped || (eligible && busy);
-        blocked = blocked || c.barrier;
+        if (c.barrier) break;
     }
     picks = out;
 }

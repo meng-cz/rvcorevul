@@ -100,13 +100,11 @@ TICK_IMPL() {
     if (waiting > 1) ++s.contention;
     uint32_t h = chosen >> 1;
     bool fetch = !(chosen & 1);
-    CacheAccess op = d_op[h];
+    CacheAccess op{};
+    if (!fetch) op = d_op[h];
     uint64_t addr = fetch ? i_addr[h] : op.addr;
-    uint64_t base = cache_line_base(addr);
-    uint32_t set = cache_set(addr, L1_SETS);
-    Copies ins = icache[set];
-    Copies data = dcache[set];
-    Reservations r = reservations.get();
+    Reservations r{};
+    if (!fetch && (op.store || op.atomic)) r = reservations.get();
     bool lr = !fetch && op.atomic && op.kind == 2;
     bool sc = !fetch && op.atomic && op.kind == 3;
     bool amo = !fetch && op.atomic && !lr && !sc;
@@ -120,9 +118,17 @@ TICK_IMPL() {
         // Cores reject atomic operations on this non-atomic device PMA.
         device(op, value);
     } else {
-        CacheEntry copy = data[h];
-        CacheLine line = copy.line;
-        if (fetch || !copy.valid || copy.address != base) {
+        uint64_t base = cache_line_base(addr);
+        uint32_t set = cache_set(addr, L1_SETS);
+        Copies data{};
+        CacheLine line{};
+        bool miss = true;
+        if (!fetch) {
+            data = dcache[set];
+            miss = !data[h].valid || data[h].address != base;
+            if (!miss) line = data[h].line;
+        }
+        if (miss) {
             bool hit = false;
             refill(base, line, hit);
             if (hit) ++s.l2_hits;
@@ -131,19 +137,25 @@ TICK_IMPL() {
             else ++s.d_misses;
         } else ++s.d_hits;
 
+        bool write = !fetch && (op.store || sc || amo);
+        Copies ins{};
+        if (fetch || write) ins = icache[set];
         if (fetch) {
             ins[h] = CacheEntry{true, false, base, line};
         } else {
-            uint64_t old = cache_read_word(line, addr);
-            value = core_load_extend(old, op.width, true);
+            uint64_t old = 0;
+            if (!write || amo) {
+                old = cache_read_word(line, addr);
+                value = core_load_extend(old, op.width, true);
+            }
             if (lr) r[h] = Reservation{true, addr, op.width};
-            if (op.store || sc || amo) {
+            if (write) {
                 uint64_t updated = op.data;
                 if (amo) {
                     ++s.amo;
                     bool word = op.width == 4;
                     updated = amo_update(op.kind, word ? core_sign_extend_32(old) : old, op.data, word);
-                } else value = 0;
+                }
                 if (sc) ++s.sc_success;
                 uint8_t mask = uint8_t((1U << op.width) - 1U);
                 line = cache_write_word(line, addr, updated, mask);
@@ -163,16 +175,19 @@ TICK_IMPL() {
                     if ((r[j].addr >> 3) == (addr >> 3)) r[j].valid = false;
                 }
             }
-            data[h] = CacheEntry{true, false, base, line};
+            // A read hit leaves both cache rows untouched.
+            if (miss || write) {
+                data[h] = CacheEntry{true, false, base, line};
+                dcache.setnext<0>(set, data);
+            }
         }
-        icache.setnext<0>(set, ins);
-        dcache.setnext<0>(set, data);
+        if (fetch || write) icache.setnext<0>(set, ins);
     }
     if (fetch) i_ack.setnext<0>(h, i_req[h]);
     else {
         d_value.setnext<0>(h, value);
         d_ack.setnext<0>(h, d_req[h]);
     }
-    reservations.setnext(r);
+    if (!fetch && (op.store || op.atomic)) reservations.setnext(r);
     counters.setnext(s);
 }

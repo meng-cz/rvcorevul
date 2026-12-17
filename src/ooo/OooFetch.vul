@@ -52,24 +52,27 @@ SERVICE(step, ARG(CoreTranslate) request, ARG(OooTraining) training, ARG(bool) r
         if (!code.fault && COHERENT) l1i(code.pa, ready, bytes);
         else if (!code.fault) ifetch(code.pa, bytes);
         // A cache miss holds the PC and any first half already fetched.
-        uint32_t boundary = COHERENT ? CACHE_LINE_BYTES : 4096;
-        bool split = !half && (instruction.va & (boundary - 1)) == boundary - 2 && (bytes & 3) == 3;
-        if (ready && split) half = bytes & 65535;
-        else if (ready) {
-            fetching = true;
-            decode_packet(request.va, bytes, half, code.fault, packet);
-            half = 0;
+        if (ready) {
+            uint32_t boundary = COHERENT ? CACHE_LINE_BYTES : 4096;
+            if (!half && (instruction.va & (boundary - 1)) == boundary - 2 && (bytes & 3) == 3)
+                half = bytes & 65535;
+            else {
+                fetching = true;
+                decode_packet(request.va, bytes, half, code.fault, packet);
+                half = 0;
+            }
         }
     }
     split_fetch.setnext(half);
 
     // The packet ends at the first control transfer. Advance speculation
     // only when the fetch packet actually enters the queue.
-    OooInstruction last = packet.first;
-    if (packet.pair) last = packet.second;
-    OooControl fetch = ooo_describe(last);
+    OooControl fetch{};
+    if (fetching) fetch = packet.pair ? ooo_describe(packet.second) : ooo_describe(packet.first);
     OooForecast prediction{};
-    predict_step(fetch, training, recover, prediction);
+    if (fetch.valid || training.op.valid || recover) {
+        predict_step(fetch, training, recover, prediction);
+    } else prediction.next_pc = fetch.sequential;
     if (fetching) {
         if (packet.pair) packet.second.prediction = prediction;
         else packet.first.prediction = prediction;
