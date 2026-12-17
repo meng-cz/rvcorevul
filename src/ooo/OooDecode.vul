@@ -1,0 +1,37 @@
+#pragma once
+#include "../header.uh"
+
+INTERFACE() {
+    SERVICE(decode, ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
+            ARG(uint8_t) fault, RESP(OooPacket) decoded);
+}
+
+HELPER() {
+inline OooInstruction decode_at(uint64_t pc, uint32_t bits) {
+    OooInstruction op{};
+    bool compact = (bits & 3) != 3;
+    op.raw = compact ? bits & 65535U : bits;
+    op.pc = pc;
+    op.fallthrough = pc + (compact ? 2 : 4);
+    uint32_t x = compact ? expand_c(op.raw) : bits;
+    CoreDecodedInst d = core_decode(x);
+    op.dec = d;
+    return op;
+}
+}
+
+SERVICE(decode, ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
+            ARG(uint8_t) fault, RESP(OooPacket) decoded) {
+    OooPacket packet{};
+    uint32_t bits = half ? (uint32_t(bytes) << 16) | half : uint32_t(bytes);
+    packet.first = decode_at(pc, fault ? 0 : bits);
+    packet.first.fetch_fault = fault;
+    packet.first.high_half = half != 0;
+    packet.pair = !fault && !half && !ooo_control(packet.first.dec) &&
+                  (pc & 4095) + ((bits & 3) == 3 ? 4 : 2) <= 4092;
+    if (packet.pair) {
+        uint32_t shift = (packet.first.fallthrough - packet.first.pc) * 8;
+        packet.second = decode_at(packet.first.fallthrough, uint32_t(bytes >> shift));
+    }
+    decoded = packet;
+}

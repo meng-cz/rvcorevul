@@ -1,0 +1,97 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooExecute.vul");
+PROJECT("../../src");
+
+REQUEST(collect, RESP(OooWritebacks) ready);
+REQUEST(issue, ARG(OooSelection) picks, ARG(OooEntry) older, ARG(OooEntry) younger,
+        ARG(bool) fp_enabled, ARG(uint8_t) frm, ARG(bool) paged,
+        RESP(OooLaneResult) first, RESP(OooLaneResult) second);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooExecute %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    auto op = [](uint32_t inst, uint64_t a, uint64_t b) {
+        OooEntry e{};
+        e.op.dec = core_decode(inst);
+        e.op.pc = 0x80;
+        e.op.fallthrough = 0x84;
+        e.a.value = a;
+        e.b.value = b;
+        return e;
+    };
+    OooLaneResult first{}, second{};
+    OooWritebacks wb{};
+    auto cycle = [&](OooEntry a, OooEntry b, bool paged = false, bool fp = true, uint8_t frm = 0) {
+        OooSelection sel{};
+        sel.older = ~0ULL;
+        sel.younger = 0;
+        sel.issued = 2;
+        collect(wb);
+        issue(sel, a, b, fp, frm, paged, first, second);
+        sim_nextcycle();
+    };
+    cycle(op(0x002080bb, 0x7fffffff, 1), op(0x000080e7, 0x123, 0)); // ADDW and JALR
+    check(first.done && first.result == 0xffffffff80000000ULL &&
+          second.done && second.taken && second.actual == 0x122 && second.result == 0x84,
+          "word sign extension and indirect link");
+    cycle(op(0x0020c463, ~0ULL, 0), op(0x0020e463, ~0ULL, 0)); // BLT vs BLTU
+    check(first.taken && first.actual == 0x88 && !second.taken && second.actual == 0x84,
+          "signed and unsigned branch");
+    auto ld = op(0x00003083, 0x20000, 0);
+    auto sd = op(0x00103023, 0x10000000, 0);
+    cycle(ld, sd);
+    check(first.fault == TRAP_L_ACCESS && !second.fault && !second.done &&
+          second.address == 0x10000000 && !second.translate, "RAM end and MMIO");
+    cycle(ld, sd, true);
+    check(first.translate && second.translate && !first.fault && !second.fault, "paged addresses");
+    ld.a.value = 1;
+    sd.a.value = 2;
+    cycle(ld, sd, true);
+    check(first.fault == CORE_ERR_LOAD_MISALIGNED && second.fault == CORE_ERR_STORE_MISALIGNED &&
+          !first.translate && !second.translate, "misalignment before translation");
+    OooEntry fault{};
+    fault.op.pc = 4094;
+    fault.op.high_half = true;
+    fault.op.fetch_fault = TRAP_I_PAGE;
+    cycle(fault, op(0x00100073, 0, 0));
+    check(first.address == 4096 && first.fault == TRAP_I_PAGE && second.fault == TRAP_BREAKPOINT,
+          "precise fault addresses");
+
+    auto div = op(0x1a007053, 0x3ff0000000000000ULL, 0); // fdiv.d 1.0 / 0.0, dyn
+    auto nop = op(0x13, 0, 0);
+    cycle(div, op(0x3007, 8, 0), false, false);
+    check(first.fault == CORE_ERR_ILLEGAL_INSTRUCTION && second.fault == first.fault, "FS off");
+    cycle(nop, div, false, true, 5);
+    check(second.fault == CORE_ERR_ILLEGAL_INSTRUCTION && !wb.fp_busy, "reserved dynamic rm");
+    cycle(div, op(0x02000033, 6, 7)); // younger MUL
+    check(!wb.fp_busy && !first.done && !second.done && !first.fault, "long operations issued");
+    unsigned fp_count = 0, mul_count = 0;
+    for (unsigned t = 1; t <= 100; ++t) {
+        OooSelection bubble{};
+        collect(wb);
+        issue(bubble, nop, nop, true, 0, false, first, second);
+        sim_nextcycle();
+        if (wb.mul_ready) {
+            ++mul_count;
+            check(t == 4 && !wb.product.ticket && wb.product.value == 42, "multiply completion");
+        }
+        if (wb.fp_ready) {
+            ++fp_count;
+            check(wb.floating.ticket == ~0ULL && wb.floating.value == 0x7ff0000000000000ULL &&
+                  wb.flags == FP_FFLAG_DZ, "floating owner, result and flags");
+        }
+    }
+    check(fp_count == 1 && mul_count == 1 && !wb.fp_busy, "lost or repeated writeback");
+    std::printf("PASS OooExecute dual lanes, branch, address, FP gating and tagged results\n");
+}

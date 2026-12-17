@@ -1,0 +1,259 @@
+#pragma once
+#include "../header.uh"
+
+INTERFACE() {
+    PARAMETER(RAM_BYTES, 131072);
+    SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events);
+    // Posted writes are visible at acceptance. Every accepted read returns
+    // exactly once on a later cycle, in any order, with its original ID.
+    REQUEST(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+            ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted);
+    REQUEST(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data);
+    QUERY(stats, OooLsuStats);
+}
+
+CONFIG(READ_SLOTS, 4);
+CONFIG(STORE_SLOTS, 4);
+
+STRUCT(Store) {
+    uint64_t base;
+    uint64_t data;
+    uint8_t mask;
+};
+STRUCT(Overlay) {
+    uint64_t data;
+    uint64_t mask;
+};
+STRUCT(Read) {
+    bool valid;
+    uint64_t ticket;
+    Overlay bypass;
+};
+ALIAS(Reads, Read, dims=[READ_SLOTS]);
+ALIAS(Stores, Store, dims=[STORE_SLOTS]);
+STRUCT(MemoryState) {
+    Reads reads;
+    Stores stores;
+    uint8_t used;
+    bool prefer_load;
+    bool reserved;
+    uint64_t address;
+    uint8_t width;
+    bool rmw;
+    uint64_t original;
+    uint64_t updated;
+};
+
+HELPER() {
+inline uint32_t index_of(uint64_t ticket) {
+    return uint32_t(ticket & (OOO_ROB_SIZE - 1));
+}
+
+inline uint8_t lanes(const OooMemoryOp &op) {
+    return uint8_t(((1U << op.width) - 1U) << (op.address & 7));
+}
+
+inline Store aligned(const OooMemoryOp &op) {
+    Store word{};
+    word.base = op.address & ~7ULL;
+    word.data = op.data << ((op.address & 7) * 8);
+    word.mask = lanes(op);
+    return word;
+}
+
+inline uint64_t expand_mask(uint8_t mask) {
+    uint64_t bits = 0;
+    for (uint32_t i = 0; i < 8; ++i)
+        bits |= ((mask >> i) & 1) ? 255ULL << (8 * i) : 0ULL;
+    return bits;
+}
+
+inline uint64_t merge(uint64_t memory, const Overlay &newer) {
+    return (memory & ~newer.mask) | (newer.data & newer.mask);
+}
+
+inline void overlay(Overlay &older, const Store &word) {
+    uint64_t mask = expand_mask(word.mask);
+    older.data = (older.data & ~mask) | (word.data & mask);
+    older.mask |= mask;
+}
+
+inline uint64_t extract(const OooMemoryOp &op, uint64_t word) {
+    uint64_t value = core_load_extend(word >> ((op.address & 7) * 8), op.width, op.zero_extend);
+    if (op.fp && op.width == 4) value |= 0xffffffff00000000ULL;
+    return value;
+}
+
+// Select in physical order using modular ages. A RAM load may pass older
+// arithmetic, branches, outstanding reads and stores with known addresses.
+// Unknown addresses, ordered operations and faults cut off speculation.
+inline uint32_t select_load(const OooMemoryWindow &w, uint64_t limit) {
+    uint32_t best = OOO_ROB_SIZE;
+    uint32_t stop = OOO_ROB_SIZE;
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        const auto op = w.ops[i];
+        uint32_t age = index_of(i - w.head);
+        bool live = age < w.tail - w.head;
+        bool ordered = op.atomic || op.barrier ||
+                       ((op.load || op.store) && (!op.address_ready || op.address >= limit));
+        if (live && ordered && age < stop) stop = age;
+        if (live && op.load && !op.sent && age < best) best = age;
+    }
+    return best < stop ? best : OOO_ROB_SIZE;
+}
+
+// Fold committed writes first. The two physical spans of the ROB are
+// reduced separately, so wraparound never changes youngest-byte priority.
+inline Overlay forward(const OooMemoryWindow &w, const MemoryState &m,
+                       uint32_t age, const Store &target, uint32_t &waiting) {
+    Overlay first{}, second{};
+    for (uint32_t i = 0; i < STORE_SLOTS; ++i) {
+        if (i < m.used && m.stores[i].base == target.base)
+            overlay(first, m.stores[i]);
+    }
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        const auto op = w.ops[i];
+        Store word = aligned(op);
+        if (op.store && index_of(i - w.head) < age && word.base == target.base &&
+            (word.mask & target.mask) != 0) {
+            if (!op.data_ready) waiting |= 1U << i;
+            if (i >= index_of(w.head)) overlay(first, word);
+            else overlay(second, word);
+        }
+    }
+    first.data = merge(first.data, second);
+    first.mask = (first.mask | second.mask) & expand_mask(target.mask);
+    return first;
+}
+}
+
+REGISTER(state, MemoryState);
+REGISTER(counters, OooLsuStats);
+QUERY(stats, OooLsuStats) { return counters.get(); }
+
+SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
+    MemoryState m = state.get();
+    OooLsuStats count = counters.get();
+    OooMemoryEvents out{};
+    const auto head = window.ops[index_of(window.head)];
+    bool active = window.head != window.tail && head.address_ready && !head.barrier;
+    uint32_t occupied = 0;
+    for (uint32_t i = 0; i < READ_SLOTS; ++i) {
+        const auto entry = m.reads[i];
+        occupied |= uint32_t(entry.valid) << i;
+    }
+    bool empty = occupied == 0;
+    uint8_t free_id = READ_SLOTS;
+    for (uint32_t i = 0; i < READ_SLOTS; ++i) {
+        if ((occupied & (1U << i)) == 0) free_id = i;
+    }
+    out.drained = empty && m.used == 0 && !m.rmw;
+
+    // Keep IDs allocated through redirects. Validate the full ticket before
+    // touching a ROB slot, even if the response arrives many wraps later.
+    bool valid = false;
+    uint8_t id = 0;
+    uint64_t word = 0;
+    dmem_response(valid, id, word);
+    if (valid && id < READ_SLOTS) {
+        Read r = m.reads[id];
+        m.reads[id].valid = false;
+        if (r.valid && r.ticket - window.head < window.tail - window.head) {
+            const auto op = window.ops[index_of(r.ticket)];
+            uint64_t value = extract(op, merge(word, r.bypass));
+            if (op.atomic && op.kind != 2) {
+                m.rmw = true;
+                m.original = value;
+                m.updated = amo_update(op.kind, value, op.data, op.width == 4);
+            } else {
+                out.completed = true;
+                out.ticket = r.ticket;
+                out.value = value;
+                if (op.atomic) {
+                    m.reserved = true;
+                    m.address = op.address;
+                    m.width = op.width;
+                }
+            }
+        } else ++count.stale;
+    }
+
+    uint32_t age = select_load(window, RAM_BYTES);
+    uint64_t ticket = window.head + age;
+    const auto load = window.ops[index_of(ticket)];
+    Store target = aligned(load);
+    uint32_t waiting = 0;
+    Overlay bypass = forward(window, m, age, target, waiting);
+    bool wait = waiting != 0;
+    bool chosen = age < OOO_ROB_SIZE;
+    if (chosen && wait) ++count.blocked;
+    bool covered = bypass.mask == expand_mask(target.mask);
+    bool local = chosen && !wait && covered && !out.completed;
+    if (local) {
+        out.completed = true;
+        out.ticket = ticket;
+        out.value = extract(load, bypass.data);
+        ++count.forwarded;
+    }
+
+    // One request per cycle. Alternate under contention, keeping all writes
+    // in retirement order. A rejected transaction has no external effects.
+    bool read = chosen && !wait && !covered && free_id < READ_SLOTS;
+    bool drain = m.used != 0 && (!read || !m.prefer_load);
+    bool ordered = active && (head.atomic || ((head.store || head.load) && head.address >= RAM_BYTES));
+    bool direct = ordered && empty && m.used == 0 && head.data_ready && (!head.sent || m.rmw);
+    bool sc = head.atomic && head.kind == 3;
+    bool failed = sc && !(m.reserved && m.address == head.address && m.width == head.width);
+    bool write = drain;
+    Store request = target;
+    if (drain) request = m.stores[0];
+    if (direct) {
+        write = head.store || sc || m.rmw;
+        request = aligned(head);
+        if (m.rmw) request.data = m.updated << ((head.address & 7) * 8);
+        ticket = window.head;
+        bypass = Overlay{};
+    }
+
+    bool accepted = false;
+    if (direct && failed) {
+        m.reserved = false;
+        out.completed = true;
+        out.ticket = window.head;
+        out.value = 1;
+    } else if (direct || drain || read) {
+        dmem(request.base, write, request.data, request.mask, write ? uint8_t(0) : free_id, accepted);
+        m.prefer_load = drain;
+        if (accepted && drain) {
+            for (uint32_t i = 1; i < STORE_SLOTS; ++i) m.stores[i-1] = m.stores[i];
+            --m.used;
+        } else if (accepted && write) {
+            m.reserved = false;
+            out.completed = true;
+            out.ticket = window.head;
+            out.value = m.rmw ? m.original : 0;
+            m.rmw = false;
+        } else if (accepted) {
+            m.reads[free_id] = Read{true, ticket, bypass};
+            out.started = true;
+            out.start_ticket = ticket;
+            if (bypass.mask) ++count.merged;
+        }
+    }
+    if ((local || out.started) && ticket != window.head) ++count.speculative;
+
+    // Only the head store can commit. Its bytes are visible to forwarding
+    // before and after the handoff from the ROB to the committed FIFO.
+    if (active && head.store && head.address < RAM_BYTES && head.data_ready) {
+        if (m.used < STORE_SLOTS) {
+            m.stores[m.used] = aligned(head);
+            ++m.used;
+            ++count.buffered;
+            out.stored = true;
+            if ((head.address & ~7ULL) == (m.address & ~7ULL)) m.reserved = false;
+        } else ++count.full;
+    }
+    events = out;
+    state.setnext(m);
+    counters.setnext(count);
+}

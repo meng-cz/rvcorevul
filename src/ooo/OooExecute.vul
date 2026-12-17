@@ -1,0 +1,125 @@
+#pragma once
+#include "../header.uh"
+#include "../common/FPU.vul"
+#include "../common/MDU.vul"
+
+INTERFACE() {
+    PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(IO_BASE, 268435456);
+    SERVICE(collect, RESP(OooWritebacks) ready);
+    SERVICE(issue, ARG(OooSelection) picks, ARG(OooEntry) older, ARG(OooEntry) younger,
+            ARG(bool) fp_enabled, ARG(uint8_t) frm, ARG(bool) paged,
+            RESP(OooLaneResult) first, RESP(OooLaneResult) second);
+}
+
+HELPER() {
+inline void execute(OooEntry &e) {
+    const auto d = e.op.dec;
+    uint64_t a = e.a.value, b = e.b.value;
+    e.done = true;
+    if (e.op.fetch_fault) {
+        e.fault = e.op.fetch_fault;
+        e.address = e.op.pc + (e.op.high_half ? 2 : 0);
+    } else if (!d.legal) {
+        e.fault = d.inst == 0x00100073U ? TRAP_BREAKPOINT :
+                  d.inst == 0x73U ? TRAP_ECALL : CORE_ERR_ILLEGAL_INSTRUCTION;
+    } else if (d.is_load || d.is_store || core_atomic_op(d)) {
+        e.address = a + d.imm;
+        bool read = d.is_load || (core_atomic_op(d) && (d.inst >> 27) == 2);
+        if (!core_naturally_aligned(e.address, d.mem_width))
+            e.fault = read ? CORE_ERR_LOAD_MISALIGNED : CORE_ERR_STORE_MISALIGNED;
+        // Ordinary stores may still be waiting for the data operand.
+        e.done = false;
+    } else if (d.is_system) {
+        e.done = false;
+    } else if (ooo_control(d)) {
+        e.taken = !d.is_branch || branch_taken(d.branch_op, a, b);
+        uint64_t target = d.is_jalr ? (a + d.imm) & ~1ULL : e.op.pc + d.imm;
+        e.actual = e.taken ? target : e.op.fallthrough;
+        e.result = e.op.fallthrough;
+    } else if (d.is_lui) e.result = d.imm;
+    else if (d.is_auipc) e.result = e.op.pc + d.imm;
+    else if (!d.is_fence) e.result = core_alu_execute(d, a, d.use_imm ? d.imm : b);
+}
+}
+
+REGISTER(fp_owner, uint64_t);
+CHILD_INSTANCE(FPU, fp);
+USE_CHILD_SERVICE(fp, s1input, fp_start, ARG(uint32_t) inst, ARG(uint64_t) rs1,
+    ARG(uint64_t) rs2, ARG(uint64_t) rs3, ARG(uint8_t) frm);
+USE_CHILD_SERVICE(fp, sNoutput, fp_result, RESP(uint64_t) result, RESP(uint8_t) fflags);
+USE_CHILD_QUERY(fp, busy_status, fp_busy, bool);
+
+CHILD_INSTANCE(MDU, mdu);
+USE_CHILD_SERVICE(mdu, issue, start_math,
+    ARG(bool) mul, ARG(CoreMathOp) product, ARG(bool) div, ARG(CoreMathOp) quotient);
+USE_CHILD_QUERY(mdu, product_ready, product_ready, bool);
+USE_CHILD_QUERY(mdu, quotient_ready, quotient_ready, bool);
+USE_CHILD_QUERY(mdu, product_result, product_result, CoreCompletion);
+USE_CHILD_QUERY(mdu, quotient_result, quotient_result, CoreCompletion);
+
+// Read the previous requests independently of the pair issued this cycle.
+SERVICE(collect, RESP(OooWritebacks) ready) {
+    OooWritebacks out{};
+    out.mul_ready = product_ready();
+    out.div_ready = quotient_ready();
+    out.product = product_result();
+    out.quotient = quotient_result();
+    out.fp_busy = fp_busy();
+    if (out.fp_busy) {
+        out.floating.ticket = fp_owner.get();
+        out.fp_ready = fp_result(out.floating.value, out.flags);
+    }
+    ready = out;
+}
+
+SERVICE(issue, ARG(OooSelection) picks, ARG(OooEntry) older, ARG(OooEntry) younger,
+            ARG(bool) fp_enabled, ARG(uint8_t) frm, ARG(bool) paged,
+            RESP(OooLaneResult) first, RESP(OooLaneResult) second) {
+    CoreMathOp product{}, quotient{};
+    bool mul = false, div = false, start_fp = false;
+    uint64_t fp_ticket = 0;
+    OooEntry floating{};
+    OooLaneResult lane0{}, lane1{};
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        if (lane < picks.issued) {
+            uint64_t t = lane == 0 ? picks.older : picks.younger;
+            OooEntry e = lane == 0 ? older : younger;
+            const auto d = e.op.dec;
+            if ((d.is_float_mem || d.is_fpu) && !fp_enabled) {
+                e.fault = CORE_ERR_ILLEGAL_INSTRUCTION;
+            } else if (d.is_muldiv) {
+                CoreMathOp request{t, e.a.value, e.b.value, d.muldiv_op, d.word_op};
+                if (d.muldiv_op <= CORE_MDU_MULHU) {
+                    mul = true;
+                    product = request;
+                } else {
+                    div = true;
+                    quotient = request;
+                }
+            } else if (d.is_fpu) {
+                if ((d.inst >> 12 & 7) == 7 && frm > 4) e.fault = CORE_ERR_ILLEGAL_INSTRUCTION;
+                else {
+                    start_fp = true;
+                    fp_ticket = t;
+                    floating = e;
+                }
+            } else execute(e);
+            bool memory = (d.is_load || d.is_store || core_atomic_op(d)) && !e.fault;
+            if (memory && !paged && e.address >= RAM_BYTES && (e.address & ~7ULL) != IO_BASE) {
+                bool load = d.is_load || (core_atomic_op(d) && (d.inst >> 27) == 2);
+                e.fault = load ? TRAP_L_ACCESS : TRAP_S_ACCESS;
+            }
+            OooLaneResult result{e.done, e.result, e.actual, e.taken, e.fault, e.address, memory && paged};
+            if (lane == 0) lane0 = result;
+            else lane1 = result;
+        }
+    }
+    start_math(mul, product, div, quotient);
+    if (start_fp) {
+        fp_start(floating.op.dec.inst, floating.a.value, floating.b.value, floating.c.value, frm);
+        fp_owner.setnext(fp_ticket);
+    }
+    first = lane0;
+    second = lane1;
+}

@@ -1,0 +1,106 @@
+#pragma once
+#include <defhelper.hpp>
+#include "../header.uh"
+#include "OooFetch.vul"
+#include "OooBackend.vul"
+
+PROJECT("..");
+
+INTERFACE() {
+    PARAMETER(RESET_PC, 0);
+    PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(BTB_WAYS, 2);
+    PARAMETER(ENABLE_RAS, 1);
+    PARAMETER(ENABLE_TAGE, 1);
+    PARAMETER(IO_BASE, 268435456);
+    REQUEST(interrupts, RESP(uint64_t) pending);
+    REQUEST(ipte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    REQUEST(dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    QUERY(privilege, CoreCsrs);
+    // At most eight bytes, stopping at the end of the physical 4 KiB page.
+    REQUEST(ifetch, ARG(uint64_t) addr, RESP(uint64_t) bytes);
+    REQUEST(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+            ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted);
+    REQUEST(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data);
+    QUERY(memory_counters, OooLsuStats);
+    QUERY(status, CoreStatus);
+    QUERY(registers, CoreRegisterFile);
+    QUERY(float_registers, CoreFloatRegisterFile);
+    QUERY(branch_stats, BranchPredictorStats);
+    QUERY(frontend_stats, OooPredictionStats);
+    QUERY(dual_issue, uint64_t);
+    QUERY(dual_retire, uint64_t);
+    QUERY(bypasses, uint64_t);
+    QUERY(squashed, uint64_t);
+    QUERY(stale_results, uint64_t);
+}
+
+REGISTER(state, CoreStatus) { state.next_fetch_pc = RESET_PC; }
+QUEUE(frontend, OooPacket, 4);
+
+CHILD_INSTANCE(OooFetch, fetch, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE,
+               PARAM(BTB_WAYS)=BTB_WAYS, PARAM(ENABLE_RAS)=ENABLE_RAS, PARAM(ENABLE_TAGE)=ENABLE_TAGE);
+CONNECT_CR_R(fetch, ipte, ipte);
+CONNECT_CR_R(fetch, ifetch, ifetch);
+USE_CHILD_SERVICE(fetch, step, fetch_step,
+    ARG(CoreTranslate) request, ARG(OooTraining) training, ARG(bool) recover,
+    RESP(bool) valid, RESP(OooPacket) packet_out, RESP(uint64_t) next_pc);
+USE_CHILD_QUERY(fetch, stats, prediction_counters, OooPredictionStats);
+
+CHILD_INSTANCE(OooBackend, backend, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(backend, interrupts, interrupts);
+CONNECT_CR_R(backend, dpte, dpte);
+CONNECT_CR_R(backend, dmem, dmem);
+CONNECT_CR_R(backend, dmem_response, dmem_response);
+USE_CHILD_SERVICE(backend, step, backend_step,
+    ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
+    RESP(CoreStatus) updated, RESP(CoreTranslate) instruction,
+    RESP(OooTraining) training, RESP(bool) redirect, RESP(bool) consume);
+USE_CHILD_QUERY(backend, privilege, backend_privilege, CoreCsrs);
+USE_CHILD_QUERY(backend, memory_counters, backend_memory_counters, OooLsuStats);
+USE_CHILD_QUERY(backend, registers, backend_registers, CoreRegisterFile);
+USE_CHILD_QUERY(backend, float_registers, backend_float_registers, CoreFloatRegisterFile);
+USE_CHILD_QUERY(backend, dual_issue, backend_dual_issue, uint64_t);
+USE_CHILD_QUERY(backend, dual_retire, backend_dual_retire, uint64_t);
+USE_CHILD_QUERY(backend, bypasses, backend_bypasses, uint64_t);
+USE_CHILD_QUERY(backend, squashed, backend_squashed, uint64_t);
+USE_CHILD_QUERY(backend, stale_results, backend_stale_results, uint64_t);
+
+QUERY(status, CoreStatus) { return state.get(); }
+QUERY(branch_stats, BranchPredictorStats) { return prediction_counters().total; }
+QUERY(frontend_stats, OooPredictionStats) { return prediction_counters(); }
+QUERY(privilege, CoreCsrs) { return backend_privilege(); }
+QUERY(memory_counters, OooLsuStats) { return backend_memory_counters(); }
+QUERY(registers, CoreRegisterFile) { return backend_registers(); }
+QUERY(float_registers, CoreFloatRegisterFile) { return backend_float_registers(); }
+QUERY(dual_issue, uint64_t) { return backend_dual_issue(); }
+QUERY(dual_retire, uint64_t) { return backend_dual_retire(); }
+QUERY(bypasses, uint64_t) { return backend_bypasses(); }
+QUERY(squashed, uint64_t) { return backend_squashed(); }
+QUERY(stale_results, uint64_t) { return backend_stale_results(); }
+
+TICK_IMPL() {
+    // Retirement can redirect fetch even with no queued packet. The queue
+    // separates the current rename input from the next fetch output.
+    bool queued = frontend.deqvalid();
+    OooPacket pending{};
+    if (queued) pending = frontend.front();
+    CoreStatus current = state.get();
+    CoreStatus s{};
+    CoreTranslate instruction{};
+    OooTraining training{};
+    bool redirect = false, consume = false;
+    backend_step(current, queued, pending, s, instruction, training, redirect, consume);
+    if (redirect) frontend.clrnext();
+    else if (consume) frontend.deqnext();
+
+    instruction.valid = !redirect && frontend.enqready();
+    instruction.va = s.next_fetch_pc;
+    bool fetched = false;
+    OooPacket packet{};
+    uint64_t next_pc = 0;
+    fetch_step(instruction, training, redirect, fetched, packet, next_pc);
+    if (fetched) frontend.enqnext(packet);
+    s.next_fetch_pc = next_pc;
+    state.setnext(s);
+}

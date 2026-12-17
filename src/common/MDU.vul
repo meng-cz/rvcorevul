@@ -1,0 +1,76 @@
+#pragma once
+#include "../header.uh"
+
+INTERFACE() {
+    SERVICE(issue, ARG(bool) mul, ARG(CoreMathOp) product, ARG(bool) div, ARG(CoreMathOp) quotient);
+    QUERY(product_ready, bool);
+    QUERY(quotient_ready, bool);
+    QUERY(product_result, CoreCompletion);
+    QUERY(quotient_result, CoreCompletion);
+}
+
+HELPER() {
+inline uint64_t multiply(uint8_t kind, bool word, uint64_t a, uint64_t b) {
+    if (kind == CORE_MDU_MUL) return word ? core_sign_extend_32(a * b) : a * b;
+    const Int<128> product = Int<64>(a) * Int<64>(b);
+    uint64_t high = (product >> 64U).to<uint64_t>();
+    if (kind != CORE_MDU_MULHU && (a >> 63)) high -= b;
+    if (kind == CORE_MDU_MULH && (b >> 63)) high -= a;
+    return high;
+}
+
+inline uint64_t divide(uint8_t kind, bool word, uint64_t a, uint64_t b) {
+    bool sign = kind == CORE_MDU_DIV || kind == CORE_MDU_REM;
+    bool rem = kind == CORE_MDU_REM || kind == CORE_MDU_REMU;
+    if (word) {
+        a = sign ? core_sign_extend_32(a) : uint32_t(a);
+        b = sign ? core_sign_extend_32(b) : uint32_t(b);
+    }
+    // Unsigned magnitudes also handle INT_MIN / -1 without signed overflow.
+    bool neg_a = sign && (a >> 63);
+    bool neg_b = sign && (b >> 63);
+    uint64_t lhs = neg_a ? 0ULL - a : a;
+    uint64_t rhs = neg_b ? 0ULL - b : b;
+    // Restoring binary division, partitioned by the enclosing PIPELINE.
+    // Each partial dividend is a prefix of lhs, so it fits in 64 bits.
+    uint64_t quotient = 0;
+    uint64_t residue = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+        uint64_t shifted = (residue << 1) | ((lhs >> (63U - i)) & 1ULL);
+        bool take = shifted >= rhs;
+        residue = take ? shifted - rhs : shifted;
+        quotient = (quotient << 1) | uint64_t(take);
+    }
+    uint64_t magnitude = rem ? residue : quotient;
+    bool negative = rem ? neg_a : neg_a != neg_b;
+    uint64_t result = negative ? 0ULL - magnitude : magnitude;
+    if (rhs == 0) result = rem ? a : ~0ULL;
+    return word ? core_sign_extend_32(result) : result;
+}
+}
+
+// The tag travels with its result. A redirect needs no special pipeline reset.
+PIPELINE(integer_product, latency=3,
+    IREG(mul_in, CoreMathOp), IVALID(mul_issue),
+    OREG(mul_out, CoreCompletion), OVALID(mul_ready)) {
+    mul_out.ticket = mul_in.ticket;
+    mul_out.value = multiply(mul_in.kind, mul_in.word, mul_in.lhs, mul_in.rhs);
+}
+PIPELINE(integer_quotient, latency=12,
+    IREG(div_in, CoreMathOp), IVALID(div_issue),
+    OREG(div_out, CoreCompletion), OVALID(div_ready)) {
+    div_out.ticket = div_in.ticket;
+    div_out.value = divide(div_in.kind, div_in.word, div_in.lhs, div_in.rhs);
+}
+
+QUERY(product_ready, bool) { return mul_ready.get(); }
+QUERY(quotient_ready, bool) { return div_ready.get(); }
+QUERY(product_result, CoreCompletion) { return mul_out.get(); }
+QUERY(quotient_result, CoreCompletion) { return div_out.get(); }
+
+SERVICE(issue, ARG(bool) mul, ARG(CoreMathOp) product, ARG(bool) div, ARG(CoreMathOp) quotient) {
+    if (mul) mul_in.setnext(product);
+    if (div) div_in.setnext(quotient);
+    mul_issue.setnext(mul);
+    div_issue.setnext(div);
+}

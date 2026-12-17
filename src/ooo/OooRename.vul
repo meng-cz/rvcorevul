@@ -1,0 +1,79 @@
+#pragma once
+#include "../header.uh"
+
+INTERFACE() {
+    QUERY(registers, CoreRegisterFile);
+    QUERY(float_registers, CoreFloatRegisterFile);
+    SERVICE(step, ARG(OooRegWrite) older, ARG(OooRegWrite) younger, ARG(bool) flush,
+            ARG(uint64_t) tail, ARG(bool) allocate, ARG(OooPacket) packet,
+            RESP(OooEntry) first, RESP(OooEntry) second);
+}
+
+ALIAS(Names, uint64_t, dims=[64]);
+ALIAS(Tags, uint8_t, dims=[64]);
+REGISTER(architectural, Names);
+REGISTER(renamed, Tags);
+
+HELPER() {
+inline void commit_write(Names &regs, Tags &tags, const OooRegWrite &write) {
+    if (write.dst) {
+        regs[write.dst] = write.value;
+        if (tags[write.dst] == write.tag) tags[write.dst] = 0;
+    }
+}
+
+inline OooSource bind_source(const Tags &tags, const Names &regs, uint8_t name) {
+    OooSource src{};
+    src.tag = tags[name];
+    src.value = regs[name];
+    return src;
+}
+
+inline OooEntry rename_op(Tags &tags, uint64_t ticket, const Names &regs, const OooInstruction &op) {
+    OooEntry e{};
+    e.op = op;
+    const auto d = op.dec;
+    // Read all names before publishing rd. The second lane sees the first
+    // lane's new mapping, including WAW and read/modify/write pairs.
+    e.a = bind_source(tags, regs, d.use_frs1 ? 32 + d.rs1 : d.use_rs1 ? d.rs1 : 0);
+    e.b = bind_source(tags, regs, d.use_frs2 ? 32 + d.rs2 : d.use_rs2 ? d.rs2 : 0);
+    e.c = bind_source(tags, regs, d.use_frs3 ? 32 + d.frs3 : 0);
+    e.dst = d.writes_frd ? 32 + d.rd : d.writes_rd ? d.rd : 0;
+    if (e.dst) tags[e.dst] = ooo_slot(ticket) + 1;
+    return e;
+}
+}
+
+QUERY(registers, CoreRegisterFile) {
+    CoreRegisterFile out{};
+    Names regs = architectural.get();
+    for (uint32_t i = 0; i < 32; ++i) out[i] = regs[i];
+    return out;
+}
+QUERY(float_registers, CoreFloatRegisterFile) {
+    CoreFloatRegisterFile out{};
+    Names regs = architectural.get();
+    for (uint32_t i = 0; i < 32; ++i) out[i] = regs[32 + i];
+    return out;
+}
+
+SERVICE(step, ARG(OooRegWrite) older, ARG(OooRegWrite) younger, ARG(bool) flush,
+            ARG(uint64_t) tail, ARG(bool) allocate, ARG(OooPacket) packet,
+            RESP(OooEntry) first, RESP(OooEntry) second) {
+    Names regs = architectural.get();
+    Tags tags = renamed.get();
+    // Apply the retiring pair before allocating the next pair. A redirect
+    // drops only speculative mappings, including on a link-register write.
+    commit_write(regs, tags, older);
+    commit_write(regs, tags, younger);
+    OooEntry a{}, b{};
+    if (flush) tags = Tags{};
+    else if (allocate) {
+        a = rename_op(tags, tail, regs, packet.first);
+        if (packet.pair) b = rename_op(tags, tail + 1, regs, packet.second);
+    }
+    first = a;
+    second = b;
+    architectural.setnext(regs);
+    renamed.setnext(tags);
+}

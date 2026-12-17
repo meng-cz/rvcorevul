@@ -13,7 +13,7 @@
 - `initial_memory`：可选的初始数据存储器字节，key 为字节地址。
 - `expected_memory`：可选的期望数据存储器字节，用于验证 store。
 
-新版 VUL 运行器位于 `test/isa/ISAMain.utb`。从仓库根目录运行：
+新版 VUL 运行器位于 `test/inorder/ISAMain.utb`。从仓库根目录运行：
 
 ```bash
 make test-isa

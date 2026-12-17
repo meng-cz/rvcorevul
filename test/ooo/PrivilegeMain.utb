@@ -1,0 +1,91 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/common/Privilege.vul");
+PROJECT("../../src");
+
+REQUEST(step, ARG(CoreCsrs) current, ARG(CoreSystemIn) action, RESP(CoreSystemOut) result);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL Privilege %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    CoreCsrs p{};
+    p.mode = 3;
+    p.mtvec = 0x101;
+    p.stvec = 0x201;
+    auto run = [&](CoreSystemIn a) {
+        CoreSystemOut r{};
+        step(p, a, r);
+        sim_nextcycle();
+        return r;
+    };
+    auto system = [&](uint32_t bits, uint64_t value = 0, uint64_t pins = 0) {
+        CoreSystemIn a{};
+        a.system = true;
+        a.inst = a.raw = bits;
+        a.pc = 0x402;
+        a.source = value;
+        a.pins = pins;
+        a.cycles = 99;
+        return run(a);
+    };
+    p.mscratch = 0x123;
+    auto r = system(0x3400d173, 0xdead); // csrrwi x2,mscratch,1
+    check(!r.fault && r.result == 0x123 && r.state.mscratch == 1, "immediate CSRRW");
+    r = system(0x3440a173, 2, 512); // csrrs x2,mip,x1
+    check(r.result == 512 && r.state.mip == 2, "external SEIP latched by CSRRS");
+    r = system(0x30209073, ~0ULL);
+    check(r.state.medeleg == 0xb3fe, "medeleg read-only bits");
+    r = system(0x34109073, 0x103);
+    check(r.state.mepc == 0x102, "IALIGN");
+    p.satp = (8ULL << 60) | 4;
+    r = system(0x18009073, (10ULL << 60) | 3);
+    check(!r.fault && r.state.satp == p.satp, "unsupported satp MODE must preserve the PPN");
+    p.mode = 0;
+    p.mcounteren = 1;
+    r = system(0xc0002173);
+    check(r.fault == CORE_ERR_ILLEGAL_INSTRUCTION && r.state.mcause == 2 &&
+          r.state.mtval == 0xc0002173 && r.target == 0x100, "U counter access without scounteren");
+    p.scounteren = 1;
+    r = system(0xc0002173);
+    check(!r.fault && r.result == 99, "read-only CSR with zero rs1");
+    check(system(0xc000a173, 0).fault == CORE_ERR_ILLEGAL_INSTRUCTION,
+          "nonzero rs1 is a write attempt even when x1 holds zero");
+
+    p.medeleg = 1ULL << 13;
+    p.mideleg = 1ULL << 9;
+    p.status = 2;
+    CoreSystemIn fault{};
+    fault.pc = 0x402;
+    fault.value = 0x12345;
+    fault.fault = TRAP_L_PAGE;
+    r = run(fault);
+    check(r.redirect && r.target == 0x200 && r.state.mode == 1 && r.state.scause == 13 &&
+          r.state.sepc == fault.pc && r.state.stval == fault.value && r.state.status == 32,
+          "delegated synchronous trap uses direct base");
+    fault.fault = 0;
+    fault.irq = 9;
+    r = run(fault);
+    check(r.target == 0x224 && r.state.scause == ((1ULL<<63)|9) && r.state.stval == 0,
+          "delegated vector offset");
+    p = r.state;
+    r = system(0x10200073);
+    check(r.redirect && r.state.mode == 0 && r.target == 0x402 && r.state.status == 34,
+          "SRET to U");
+    p.mode = 3;
+    p.status = (1ULL<<17) | (1ULL<<11) | 128;
+    p.mepc = 0x888;
+    r = system(0x30200073);
+    check(r.redirect && r.target == 0x888 && r.state.mode == 1 && r.state.status == 136,
+          "MRET clears MPRV below M");
+    std::printf("PASS Privilege CSR permissions, WARL, trap delegation, vectoring and xRET\n");
+}

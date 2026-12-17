@@ -1,0 +1,297 @@
+#pragma once
+#include "../header.uh"
+#include "OooMemory.vul"
+#include "OooRetire.vul"
+#include "OooIssue.vul"
+#include "OooExecute.vul"
+#include "OooRename.vul"
+
+INTERFACE() {
+    PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(IO_BASE, 268435456);
+    REQUEST(interrupts, RESP(uint64_t) pending);
+    REQUEST(dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    REQUEST(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+            ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted);
+    REQUEST(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data);
+    QUERY(privilege, CoreCsrs);
+    QUERY(memory_counters, OooLsuStats);
+    QUERY(registers, CoreRegisterFile);
+    QUERY(float_registers, CoreFloatRegisterFile);
+    QUERY(dual_issue, uint64_t);
+    QUERY(dual_retire, uint64_t);
+    QUERY(bypasses, uint64_t);
+    QUERY(squashed, uint64_t);
+    QUERY(stale_results, uint64_t);
+    SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
+            RESP(CoreStatus) updated, RESP(CoreTranslate) instruction,
+            RESP(OooTraining) training, RESP(bool) redirect, RESP(bool) consume);
+}
+
+// Keep the full ROB local. Send compact scheduling and memory views to
+// the arbiters and only the selected slots to execution and retirement.
+ALIAS(Entries, OooEntry, dims=[OOO_ROB_SIZE]);
+STRUCT(Window) {
+    Entries slots;
+    uint64_t head;
+    uint64_t tail;
+};
+
+STRUCT(Counters) {
+    uint64_t dual_issue;
+    uint64_t dual_retire;
+    uint64_t bypasses;
+    uint64_t squashed;
+    uint64_t stale;
+};
+
+HELPER() {
+inline OooSource wake(OooSource src, const Window &w) {
+    uint32_t index = ooo_slot(src.tag - 1U);
+    if (src.tag != 0 && w.slots[index].done) {
+        src.value = w.slots[index].result;
+        src.tag = 0;
+    }
+    return src;
+}
+
+inline void complete(Window &w, Counters &stats, uint64_t ticket, uint64_t value, uint8_t flags) {
+    if (ticket - w.head >= w.tail - w.head) {
+        ++stats.stale;
+        return;
+    }
+    uint32_t index = ooo_slot(ticket);
+    w.slots[index].result = value;
+    w.slots[index].flags = flags;
+    w.slots[index].done = true;
+}
+
+inline OooMemoryWindow memory_view(const Window &w, uint8_t irq) {
+    OooMemoryWindow window{};
+    window.head = w.head;
+    window.tail = w.tail;
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        OooEntry e = w.slots[i];
+        const auto d = e.op.dec;
+        OooMemoryOp op{};
+        op.address = e.address;
+        op.data = e.b.value;
+        op.width = d.mem_width;
+        op.kind = d.inst >> 27;
+        op.load = d.is_load;
+        op.store = d.is_store;
+        op.atomic = core_atomic_op(d);
+        op.barrier = d.is_fence || e.fault != 0 || irq != 0;
+        op.address_ready = e.issued && !e.translate;
+        op.translate = e.translate;
+        op.data_ready = e.b.tag == 0;
+        op.sent = e.sent || e.done;
+        op.zero_extend = d.mem_unsigned;
+        op.fp = d.is_float_mem;
+        window.ops[i] = op;
+    }
+    return window;
+}
+
+inline OooCandidates issue_view(const Window &w) {
+    OooCandidates candidates{};
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        const auto d = w.slots[i].op.dec;
+        candidates[i].issued = w.slots[i].issued;
+        candidates[i].waiting = (w.slots[i].a.tag | w.slots[i].c.tag) != 0 ||
+                                (!d.is_store && w.slots[i].b.tag != 0);
+        candidates[i].barrier = d.is_system || d.is_fence;
+        candidates[i].floating = d.is_fpu;
+        candidates[i].product = d.is_muldiv && d.muldiv_op <= CORE_MDU_MULHU;
+        candidates[i].quotient = d.is_muldiv && d.muldiv_op > CORE_MDU_MULHU;
+    }
+    return candidates;
+}
+
+inline void record_issue(OooEntry &e, const OooLaneResult &result) {
+    e.issued = true;
+    e.translate = result.translate;
+    e.done = result.done;
+    e.result = result.result;
+    e.fault = result.fault;
+    e.address = result.address;
+    e.actual = result.actual;
+    e.taken = result.taken;
+}
+}
+
+REGISTER(rob, Window);
+REGISTER(stats, Counters);
+REGISTER(csrs, CoreCsrs) { csrs.mode = 3; csrs.status = 0x2000; }
+
+CHILD_INSTANCE(OooRename, rename);
+USE_CHILD_SERVICE(rename, step, rename_step,
+    ARG(OooRegWrite) older, ARG(OooRegWrite) younger, ARG(bool) flush,
+    ARG(uint64_t) tail, ARG(bool) allocate, ARG(OooPacket) packet,
+    RESP(OooEntry) first, RESP(OooEntry) second);
+USE_CHILD_QUERY(rename, registers, integer_regs, CoreRegisterFile);
+USE_CHILD_QUERY(rename, float_registers, float_regs, CoreFloatRegisterFile);
+
+CHILD_INSTANCE(OooMemory, memory, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(memory, dpte, dpte);
+CONNECT_CR_R(memory, dmem, dmem);
+CONNECT_CR_R(memory, dmem_response, dmem_response);
+USE_CHILD_SERVICE(memory, step, memory_step,
+    ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
+    RESP(OooMemoryEvents) events, RESP(uint32_t) index, RESP(CorePhysical) physical);
+USE_CHILD_QUERY(memory, stats, memory_stats, OooLsuStats);
+
+CHILD_INSTANCE(OooRetire, retirement);
+USE_CHILD_SERVICE(retirement, step, retire_step,
+    ARG(CoreStatus) current, ARG(CoreCsrs) csrs, ARG(uint64_t) pins, ARG(uint8_t) irq,
+    ARG(bool) drained, ARG(uint64_t) used, ARG(uint64_t) restart,
+    ARG(OooEntry) head, ARG(OooEntry) second, RESP(OooRetirement) result);
+
+CHILD_INSTANCE(OooIssue, scheduler);
+USE_CHILD_SERVICE(scheduler, select_pair, select_pair,
+    ARG(OooCandidates) candidates, ARG(uint64_t) head, ARG(uint64_t) used,
+    ARG(bool) fp_busy, RESP(OooSelection) picks);
+
+CHILD_INSTANCE(OooExecute, execution, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+USE_CHILD_SERVICE(execution, collect, collect,
+    RESP(OooWritebacks) ready);
+USE_CHILD_SERVICE(execution, issue, execute_pair,
+    ARG(OooSelection) picks, ARG(OooEntry) older, ARG(OooEntry) younger,
+    ARG(bool) fp_enabled, ARG(uint8_t) frm, ARG(bool) paged,
+    RESP(OooLaneResult) first, RESP(OooLaneResult) second);
+
+QUERY(privilege, CoreCsrs) { return csrs.get(); }
+QUERY(memory_counters, OooLsuStats) { return memory_stats(); }
+QUERY(dual_issue, uint64_t) { return stats.get().dual_issue; }
+QUERY(dual_retire, uint64_t) { return stats.get().dual_retire; }
+QUERY(bypasses, uint64_t) { return stats.get().bypasses; }
+QUERY(squashed, uint64_t) { return stats.get().squashed; }
+QUERY(stale_results, uint64_t) { return stats.get().stale; }
+QUERY(registers, CoreRegisterFile) { return integer_regs(); }
+QUERY(float_registers, CoreFloatRegisterFile) { return float_regs(); }
+
+SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
+            RESP(CoreStatus) updated, RESP(CoreTranslate) instruction,
+            RESP(OooTraining) training, RESP(bool) redirect, RESP(bool) consume) {
+    CoreStatus s = current;
+    CoreCsrs p = csrs.get();
+    uint64_t pins = 0;
+    interrupts(pins);
+    pins &= 0xa88; // MEIP, SEIP, MTIP, MSIP
+    Window w = rob.get();
+    Counters count = stats.get();
+
+    // Completions are visible to retirement and issue in this cycle.
+    OooWritebacks wb{};
+    collect(wb);
+    if (wb.mul_ready) complete(w, count, wb.product.ticket, wb.product.value, 0);
+    if (wb.div_ready) complete(w, count, wb.quotient.ticket, wb.quotient.value, 0);
+    if (wb.fp_ready) complete(w, count, wb.floating.ticket, wb.floating.value, wb.flags);
+
+    // Interrupts cannot split an accepted MMIO read or atomic RMW.
+    // Block new LSU traffic while draining the previous retirement boundary.
+    uint32_t first = ooo_slot(w.head);
+    OooEntry head = w.slots[first];
+    bool has_head = w.head != w.tail;
+    uint8_t irq = interrupt_code(p, pins);
+    if (has_head && head.sent && (core_atomic_op(head.op.dec) || head.address >= RAM_BYTES)) irq = 0;
+    CoreTranslate data = core_translation(p, false);
+    OooMemoryEvents events{};
+    CorePhysical physical{};
+    uint32_t index = 0;
+    // Child ports are packed field by field. Build each view once before
+    // crossing the module boundary so RTL elaboration shares the scan.
+    OooMemoryWindow mem = memory_view(w, irq);
+    memory_step(mem, data, events, index, physical);
+    if (events.started) w.slots[ooo_slot(events.start_ticket)].sent = true;
+    if (events.completed) complete(w, count, events.ticket, events.value, 0);
+    if (events.stored) w.slots[ooo_slot(w.head)].done = true;
+
+    // An empty ROB is also an interrupt boundary, notably just after xRET
+    // or a status write. The oldest queued packet precedes the fetch cursor.
+    // During a split fetch the cursor still points at the first halfword.
+    OooRetirement commit{};
+    uint32_t second = ooo_slot(w.head + 1);
+    retire_step(s, p, pins, irq, events.drained, w.tail - w.head,
+                queued ? pending.first.pc : s.next_fetch_pc,
+                w.slots[first], w.slots[second], commit);
+    s = commit.state;
+    p = commit.csrs;
+    if (commit.system_done) {
+        w.slots[first].done = true;
+        w.slots[first].result = commit.system_value;
+    }
+    // A walk result cannot retire until the next cycle. A fault keeps its VA.
+    if (physical.ready) {
+        w.slots[index].translate = false;
+        w.slots[index].fault = physical.fault;
+        if (!physical.fault) w.slots[index].address = physical.pa;
+    }
+
+    // Read the previous producers before retirement can recycle their slots.
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        w.slots[i].a = wake(w.slots[i].a, w);
+        w.slots[i].b = wake(w.slots[i].b, w);
+        w.slots[i].c = wake(w.slots[i].c, w);
+    }
+    OooRegWrite write0{}, write1{};
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        if (lane >= commit.retired) break;
+        uint32_t i = ooo_slot(w.head);
+        OooRegWrite write{w.slots[i].dst, uint8_t(i + 1), w.slots[i].result};
+        if (lane == 0) write0 = write;
+        else write1 = write;
+        ++w.head;
+    }
+    if (commit.retired == 2) ++count.dual_retire;
+    if (commit.redirect) {
+        count.squashed += w.tail - w.head;
+        w.head = w.tail;
+    }
+
+    // On a flush the window is empty. Still drive both pipeline valid bits
+    // so that old operations advance and a new bubble enters each pipe.
+    OooSelection picks{};
+    OooCandidates candidates = issue_view(w);
+    select_pair(candidates, w.head, w.tail - w.head, wb.fp_busy, picks);
+    OooLaneResult older{}, younger{};
+    bool paged = data.mode != 3 && (data.satp >> 60) != 0;
+    uint32_t i0 = ooo_slot(picks.older);
+    uint32_t i1 = ooo_slot(picks.younger);
+    execute_pair(picks, w.slots[i0], w.slots[i1], (p.status & 0x6000) != 0,
+                 s.frm, paged, older, younger);
+    if (picks.issued) record_issue(w.slots[i0], older);
+    if (picks.issued == 2) {
+        record_issue(w.slots[i1], younger);
+        ++count.dual_issue;
+    }
+    count.bypasses += picks.bypasses;
+
+    // Rename after issue. A pair either enters together or stays queued.
+    bool take = !commit.redirect && queued && w.tail - w.head + 1 + pending.pair <= OOO_ROB_SIZE;
+    OooEntry a{}, b{};
+    rename_step(write0, write1, commit.redirect, w.tail, take, pending, a, b);
+    if (take) {
+        w.slots[ooo_slot(w.tail)] = a;
+        ++w.tail;
+        if (pending.pair) {
+            w.slots[ooo_slot(w.tail)] = b;
+            ++w.tail;
+        }
+    }
+    s.fpu_busy = picks.fp_used;
+    s.muldiv_busy = false;
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        uint32_t age = ooo_slot(i - ooo_slot(w.head));
+        if (age < w.tail - w.head && w.slots[i].issued && !w.slots[i].done &&
+            w.slots[i].op.dec.is_muldiv) s.muldiv_busy = true;
+    }
+    csrs.setnext(p);
+    rob.setnext(w);
+    stats.setnext(count);
+    updated = s;
+    instruction = core_translation(p, true);
+    training = commit.training;
+    redirect = commit.redirect;
+    consume = take;
+}

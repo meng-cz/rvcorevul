@@ -1,0 +1,256 @@
+#pragma once
+#include "../header.uh"
+
+INTERFACE() {
+    PARAMETER(BTB_WAYS, 2);
+    PARAMETER(ENABLE_RAS, 1);
+    PARAMETER(ENABLE_TAGE, 1);
+    SERVICE(step, ARG(OooControl) fetch, ARG(OooTraining) update,
+            ARG(bool) recover, RESP(OooForecast) prediction);
+    QUERY(stats, OooPredictionStats);
+}
+
+STRUCT(Target) {
+    uint64_t address;
+    uint8_t confidence;
+};
+STRUCT(TaggedEntry) {
+    uint16_t tag;
+    uint8_t direction;
+    uint8_t useful;
+};
+STRUCT(Location) {
+    uint8_t index;
+    uint16_t tag;
+};
+STRUCT(BankRead) {
+    Location loc;
+    TaggedEntry entry;
+    bool valid;
+};
+ALIAS(Returns, uint64_t, dims=[16]);
+STRUCT(History) {
+    uint64_t path;
+    Returns stack;
+    uint8_t top;
+    uint8_t depth;
+};
+
+HELPER() {
+inline uint8_t adjust(uint8_t value, bool up, uint8_t limit) {
+    if (up && value < limit) ++value;
+    if (!up && value) --value;
+    return value;
+}
+
+inline void advance(History &h, const OooControl &op, uint64_t next_pc) {
+    // Equal target and fallthrough cannot cause a redirect. Encode them
+    // identically on both paths so training always sees the original history.
+    if (op.conditional && ENABLE_TAGE)
+        h.path = (h.path << 1) | uint64_t(next_pc != op.sequential);
+    if (ENABLE_RAS && op.pop && h.depth) {
+        h.top = (h.top - 1U) & 15;
+        --h.depth;
+    }
+    if (ENABLE_RAS && op.push) {
+        h.stack[h.top] = op.sequential;
+        h.top = (h.top + 1U) & 15;
+        if (h.depth < 16) ++h.depth;
+    }
+}
+
+// Independent folds for the 8-bit index and 12-bit partial tag.
+inline Location locate(uint64_t key, uint64_t history, uint8_t length) {
+    uint64_t h = history & ((1ULL << length) - 1);
+    uint64_t x = h ^ (h >> 32);
+    x ^= x >> 16;
+    x ^= x >> 8;
+    uint64_t a = h ^ (h >> 12) ^ (h >> 24) ^ (h >> 36) ^ (h >> 48);
+    uint64_t b = h ^ (h >> 11) ^ (h >> 22) ^ (h >> 33) ^ (h >> 44) ^ (h >> 55);
+    Location loc{};
+    loc.index = uint8_t(key ^ (key >> 8) ^ x);
+    loc.tag = (key ^ (key >> 12) ^ a ^ (b << 1)) & 4095;
+    return loc;
+}
+
+inline bool matches(const BankRead &r) {
+    return r.valid && r.entry.tag == r.loc.tag;
+}
+
+// Visit shortest to longest, keeping the two most specific predictions.
+inline void consider(OooForecast &p, uint8_t bank, const BankRead &r) {
+    if (matches(r)) {
+        p.alternate = p.primary;
+        p.primary = r.entry.direction >= 4;
+        p.weak = !r.entry.useful && (r.entry.direction == 3 || r.entry.direction == 4);
+        p.provider = bank;
+    }
+}
+
+inline bool candidate(const BankRead &r, uint8_t bank, uint8_t provider) {
+    return bank > provider && (!r.valid || (!r.entry.useful && !matches(r)));
+}
+
+// A row may have been replaced between fetch and retirement. Never train a
+// different tag. On allocation pressure age the longer histories together.
+inline bool train(BankRead &r, uint8_t bank, const OooTraining &u, uint8_t allocate) {
+    const auto p = u.prediction;
+    if (bank == p.provider && matches(r)) {
+        r.entry.direction = adjust(r.entry.direction, u.taken, 7);
+        if (p.primary != p.alternate)
+            r.entry.useful = adjust(r.entry.useful, p.primary == u.taken, 3);
+        return true;
+    }
+    if (bank == allocate) {
+        r.entry.tag = r.loc.tag;
+        r.entry.direction = u.taken ? 4 : 3;
+        r.entry.useful = 0;
+        return true;
+    }
+    if (!allocate && p.taken != u.taken && bank > p.provider && r.valid && r.entry.useful) {
+        --r.entry.useful;
+        return true;
+    }
+    return false;
+}
+}
+
+MAP(targets, uint64_t, Target, sets=128, ways=BTB_WAYS, policy=fifo, read_ports=2);
+MAP(bimodal, uint16_t, uint8_t, sets=1024, read_ports=2);
+MAP(t1, uint8_t, TaggedEntry, sets=256, read_ports=2);
+MAP(t2, uint8_t, TaggedEntry, sets=256, read_ports=2);
+MAP(t3, uint8_t, TaggedEntry, sets=256, read_ports=2);
+MAP(t4, uint8_t, TaggedEntry, sets=256, read_ports=2);
+REGISTER(committed, History);
+REGISTER(speculative, History);
+REGISTER(chooser, uint8_t) { chooser = 7; }
+REGISTER(counters, OooPredictionStats);
+QUERY(stats, OooPredictionStats) { return counters.get(); }
+
+SERVICE(step, ARG(OooControl) fetch, ARG(OooTraining) update,
+        ARG(bool) recover, RESP(OooForecast) prediction) {
+    History spec = speculative.get();
+    History arch = committed.get();
+    OooPredictionStats count = counters.get();
+    uint8_t preference = chooser.get();
+    OooForecast p{};
+    p.next_pc = fetch.sequential;
+    if (fetch.valid && !recover) {
+        uint64_t key = fetch.pc >> 1;
+        p.hit = targets.read<0>(key);
+        Target target = targets.value<0>();
+        p.taken = !fetch.conditional || (p.hit && target.confidence >= 2);
+        if (ENABLE_TAGE && fetch.conditional) {
+            bool found = bimodal.read<0>(uint16_t(key & 1023));
+            p.primary = found && bimodal.value<0>() >= 2;
+            BankRead r1{};
+            r1.loc = locate(key, spec.path, 4);
+            r1.valid = t1.read<0>(r1.loc.index);
+            r1.entry = t1.value<0>();
+            consider(p, 1, r1);
+            BankRead r2{};
+            r2.loc = locate(key, spec.path, 10);
+            r2.valid = t2.read<0>(r2.loc.index);
+            r2.entry = t2.value<0>();
+            consider(p, 2, r2);
+            BankRead r3{};
+            r3.loc = locate(key, spec.path, 24);
+            r3.valid = t3.read<0>(r3.loc.index);
+            r3.entry = t3.value<0>();
+            consider(p, 3, r3);
+            BankRead r4{};
+            r4.loc = locate(key, spec.path, 56);
+            r4.valid = t4.read<0>(r4.loc.index);
+            r4.entry = t4.value<0>();
+            consider(p, 4, r4);
+            p.used_alt = p.weak && preference >= 8;
+            p.taken = p.used_alt ? p.alternate : p.primary;
+        }
+        if (fetch.indirect) {
+            if (p.hit) p.next_pc = target.address;
+            if (ENABLE_RAS && fetch.pop && spec.depth) {
+                p.ras = true;
+                p.next_pc = (spec.stack[(spec.top - 1U) & 15] + fetch.offset) & ~1ULL;
+            }
+        } else if (p.taken) {
+            p.next_pc = fetch.conditional && p.hit ? target.address : fetch.pc + fetch.offset;
+        }
+        advance(spec, fetch, p.next_pc);
+    }
+    prediction = p;
+
+    // Only retired control transfers train tables. The in-order retirement
+    // stream reconstructs the history before this branch without ROB snapshots.
+    const auto op = update.op;
+    if (op.valid) {
+        const auto old = update.prediction;
+        bool miss = old.next_pc != update.actual;
+        ++count.total.prediction_count;
+        if (old.hit) ++count.total.btb_hit_count;
+        if (miss) ++count.total.misprediction_count;
+        if (op.indirect) {
+            ++count.indirect;
+            if (miss) ++count.indirect_misses;
+            if (op.pop) ++count.returns;
+            if (old.ras) ++count.ras_used;
+            if (old.ras && miss) ++count.ras_misses;
+        }
+        uint64_t key = op.pc >> 1;
+        bool hit = targets.read<1>(key);
+        Target target{};
+        target.address = op.conditional ? op.pc + op.offset : update.actual;
+        target.confidence = adjust(hit ? targets.value<1>().confidence : 1, update.taken, 3);
+        targets.writenext(key, target);
+        if (op.conditional) {
+            ++count.conditional;
+            if (old.taken != update.taken) ++count.direction_misses;
+        }
+        if (ENABLE_TAGE && op.conditional) {
+            if (old.provider) ++count.tagged_hits;
+            if (old.provider == 4) ++count.longest;
+            if (old.used_alt) ++count.alternate;
+            if (old.weak && old.primary != old.alternate)
+                preference = adjust(preference, old.alternate == update.taken, 15);
+            uint16_t index = key & 1023;
+            bool found = bimodal.read<1>(index);
+            bimodal.writenext(index, adjust(found ? bimodal.value<1>() : 1, update.taken, 3));
+            BankRead r1{};
+            r1.loc = locate(key, arch.path, 4);
+            r1.valid = t1.read<1>(r1.loc.index);
+            r1.entry = t1.value<1>();
+            BankRead r2{};
+            r2.loc = locate(key, arch.path, 10);
+            r2.valid = t2.read<1>(r2.loc.index);
+            r2.entry = t2.value<1>();
+            BankRead r3{};
+            r3.loc = locate(key, arch.path, 24);
+            r3.valid = t3.read<1>(r3.loc.index);
+            r3.entry = t3.value<1>();
+            BankRead r4{};
+            r4.loc = locate(key, arch.path, 56);
+            r4.valid = t4.read<1>(r4.loc.index);
+            r4.entry = t4.value<1>();
+            uint8_t allocate = 0;
+            if (old.taken != update.taken) {
+                if (candidate(r1, 1, old.provider)) allocate = 1;
+                else if (candidate(r2, 2, old.provider)) allocate = 2;
+                else if (candidate(r3, 3, old.provider)) allocate = 3;
+                else if (candidate(r4, 4, old.provider)) allocate = 4;
+                if (allocate) ++count.allocations;
+            }
+            if (train(r1, 1, update, allocate)) t1.writenext(r1.loc.index, r1.entry);
+            if (train(r2, 2, update, allocate)) t2.writenext(r2.loc.index, r2.entry);
+            if (train(r3, 3, update, allocate)) t3.writenext(r3.loc.index, r3.entry);
+            if (train(r4, 4, update, allocate)) t4.writenext(r4.loc.index, r4.entry);
+        }
+        advance(arch, op, update.actual);
+    }
+    if (recover) {
+        spec = arch;
+        ++count.recoveries;
+    }
+    committed.setnext(arch);
+    speculative.setnext(spec);
+    chooser.setnext(preference);
+    counters.setnext(count);
+}

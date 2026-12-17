@@ -1,0 +1,123 @@
+#pragma once
+
+#include "../../header.uh"
+#include "L1I.vul"
+#include "L1D.vul"
+#include "L2.vul"
+#include "Mem.vul"
+
+INTERFACE() {
+    PARAMETER(L1I_SETS, 32);
+    PARAMETER(L1D_SETS, 16);
+    PARAMETER(L2_SETS, 64);
+    PARAMETER(L1_L2_BEAT_BYTES, 16);
+    PARAMETER(L2_MEM_BEAT_BYTES, 16);
+    PARAMETER(L1_LOOKUP_CYCLES, 1);
+    PARAMETER(L2_LOOKUP_CYCLES, 4);
+    PARAMETER(REQUEST_CYCLES, 1);
+    PARAMETER(REFILL_CYCLES, 1);
+    PARAMETER(MEM_ACCESS_CYCLES, 20);
+    PARAMETER(MMIO_ADDR, 0x10000000);
+
+    SERVICE(read_ipte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    REQUEST(ipte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    SERVICE(read_dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    REQUEST(dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    SERVICE(fetch, ARG(uint64_t) addr, RESP(bool) done, RESP(uint32_t) inst);
+    SERVICE(access, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+            ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata);
+    REQUEST(backing_read, ARG(uint64_t) addr, RESP(CacheLine) line);
+    REQUEST(backing_write, ARG(uint64_t) addr, ARG(CacheLine) line);
+    REQUEST(mmio, handshake=true, ARG(uint64_t) addr, ARG(bool) write,
+            ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata);
+    QUERY(cache_stats, CacheHierarchyStats);
+}
+
+CHILD_INSTANCE(L1I, l1i, PARAM(SETS)=L1I_SETS, PARAM(BEAT_BYTES)=L1_L2_BEAT_BYTES,
+    PARAM(LOOKUP_CYCLES)=L1_LOOKUP_CYCLES, PARAM(REQUEST_CYCLES)=REQUEST_CYCLES,
+    PARAM(REFILL_CYCLES)=REFILL_CYCLES);
+CHILD_INSTANCE(L1D, l1d, PARAM(SETS)=L1D_SETS, PARAM(BEAT_BYTES)=L1_L2_BEAT_BYTES,
+    PARAM(LOOKUP_CYCLES)=L1_LOOKUP_CYCLES, PARAM(REQUEST_CYCLES)=REQUEST_CYCLES,
+    PARAM(REFILL_CYCLES)=REFILL_CYCLES);
+CHILD_INSTANCE(L2, l2, PARAM(SETS)=L2_SETS, PARAM(UPPER_BEAT_BYTES)=L1_L2_BEAT_BYTES,
+    PARAM(LOWER_BEAT_BYTES)=L2_MEM_BEAT_BYTES, PARAM(LOOKUP_CYCLES)=L2_LOOKUP_CYCLES,
+    PARAM(REQUEST_CYCLES)=REQUEST_CYCLES, PARAM(REFILL_CYCLES)=REFILL_CYCLES);
+CHILD_INSTANCE(Mem, mem, PARAM(BEAT_BYTES)=L2_MEM_BEAT_BYTES,
+    PARAM(ACCESS_CYCLES)=MEM_ACCESS_CYCLES);
+
+CONNECT_S_CS(fetch, l1i, fetch);
+CONNECT_CR_CS(l1i, probe_instruction, l1d, probe_instruction);
+USE_CHILD_SERVICE(l1i, invalidate, invalidate_instruction, ARG(uint64_t) addr);
+USE_CHILD_SERVICE(l1d, access, cached_access, ARG(uint64_t) addr, ARG(bool) write,
+    ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata);
+
+// The two L2 ingress slots are indexed by client, including the read response.
+CONNECT_CR_CS(l1i, lower_request, l2, accept_i);
+CONNECT_CR_CS(l1i, lower_read, l2, read_i_beat);
+CONNECT_CR_CS(l1d, lower_request, l2, accept_d);
+CONNECT_CR_CS(l1d, lower_read, l2, read_d_beat);
+CONNECT_CR_CS(l1d, lower_write, l2, write_beat);
+CONNECT_CR_CS(l1d, lower_ack, l2, write_ack);
+
+CONNECT_CR_CS(l2, lower_request, mem, accept);
+CONNECT_CR_CS(l2, lower_read, mem, read_beat);
+CONNECT_CR_CS(l2, lower_write, mem, write_beat);
+CONNECT_CR_CS(l2, lower_ack, mem, write_ack);
+CONNECT_CR_R(mem, backing_read, backing_read);
+CONNECT_CR_R(mem, backing_write, backing_write);
+
+USE_CHILD_QUERY(l1i, stats, l1i_stats, CacheStats);
+USE_CHILD_QUERY(l1d, stats, l1d_stats, CacheStats);
+USE_CHILD_QUERY(l2, stats, l2_stats, CacheStats);
+USE_CHILD_QUERY(mem, stats, mem_stats, CacheMemStats);
+
+USE_CHILD_SERVICE(l1d, probe_ipte, l1_ipte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+USE_CHILD_SERVICE(l2, probe_ipte, l2_ipte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+
+SERVICE(read_ipte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    bool hit = false;
+    CacheLine line = 0;
+    l1_ipte(addr, hit, line);
+    if (!hit) l2_ipte(addr, hit, line);
+    uint64_t value = 0;
+    if (hit) value = cache_read_word(line, addr);
+    else ipte(addr, value);
+    data = value;
+}
+
+USE_CHILD_SERVICE(l1d, probe_dpte, l1_dpte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+USE_CHILD_SERVICE(l2, probe_dpte, l2_dpte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+
+SERVICE(read_dpte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    bool hit = false;
+    CacheLine line = 0;
+    l1_dpte(addr, hit, line);
+    if (!hit) l2_dpte(addr, hit, line);
+    uint64_t value = 0;
+    if (hit) value = cache_read_word(line, addr);
+    else dpte(addr, value);
+    data = value;
+}
+
+SERVICE(access, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+        ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata) {
+    uint64_t value = 0;
+    bool complete = false;
+    if (addr == MMIO_ADDR) {
+        complete = mmio(addr, write, wdata, wmask, value);
+    } else {
+        cached_access(addr, write, wdata, wmask, complete, value);
+        if (complete && write && wmask) invalidate_instruction(addr);
+    }
+    done = complete;
+    rdata = value;
+}
+
+QUERY(cache_stats, CacheHierarchyStats) {
+    CacheHierarchyStats result{};
+    result.l1i = l1i_stats();
+    result.l1d = l1d_stats();
+    result.l2 = l2_stats();
+    result.mem = mem_stats();
+    return result;
+}

@@ -1,0 +1,55 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooIssue.vul");
+PROJECT("../../src");
+
+REQUEST(select_pair, ARG(OooCandidates) candidates, ARG(uint64_t) head, ARG(uint64_t) used,
+        ARG(bool) fp_busy, RESP(OooSelection) picks);
+
+SIMULATION() {
+    sim_reset();
+    OooCandidates slots{};
+    uint64_t head = ~1ULL;
+    auto select = [&](uint64_t used, bool busy = false) {
+        OooSelection picks{};
+        select_pair(slots, head, used, busy, picks);
+        sim_nextcycle();
+        return picks;
+    };
+    // The oldest producer is waiting. The two multiplies cannot share
+    // a port, so the second lane selects a younger division across wrap.
+    slots[OOO_ROB_SIZE-2].waiting = true;
+    slots[OOO_ROB_SIZE-1].product = true;
+    slots[0].product = true;
+    slots[1].quotient = true;
+    auto p = select(4);
+    if (p.issued != 2 || p.older != ~0ULL || p.younger != 1 || p.bypasses != 2) std::exit(1);
+    p = select(3);
+    if (p.issued != 1 || p.older != ~0ULL) std::exit(2);
+
+    // A serializing op blocks younger slots even after it has issued.
+    slots[0] = {};
+    slots[0].barrier = true;
+    p = select(4);
+    if (p.issued != 1 || p.older != ~0ULL) std::exit(3);
+    head = 0;
+    p = select(2);
+    if (p.issued != 1 || p.older != 0) std::exit(4);
+    slots[0].issued = true;
+    if (select(2).issued) std::exit(5);
+
+    slots = {};
+    slots[0].floating = slots[1].floating = true;
+    p = select(3);
+    if (!p.fp_used || p.issued != 2 || p.older || p.younger != 2 || p.bypasses != 1) std::exit(6);
+    p = select(3, true);
+    if (!p.fp_used || p.issued != 1 || p.older != 2 || p.bypasses != 1) std::exit(7);
+    p = select(0, true);
+    if (p.issued || !p.fp_used) std::exit(8);
+    std::printf("PASS issue wrap, barriers, functional unit conflicts and empty ROB\n");
+}

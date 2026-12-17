@@ -1,0 +1,84 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/common/MDU.vul");
+PROJECT("../../src");
+
+REQUEST(issue, ARG(bool) mul, ARG(CoreMathOp) product, ARG(bool) div, ARG(CoreMathOp) quotient);
+QUERY(product_ready, bool);
+QUERY(quotient_ready, bool);
+QUERY(product_result, CoreCompletion);
+QUERY(quotient_result, CoreCompletion);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL MDU %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    struct Vector {
+        uint8_t kind;
+        bool word;
+        uint64_t a, b, expected;
+    };
+    constexpr uint64_t neg = ~0ULL, min = 1ULL << 63;
+    const Vector mul[] = {
+        {CORE_MDU_MUL, false, neg, 5, neg-4},
+        {CORE_MDU_MULH, false, min, neg, 0},
+        {CORE_MDU_MULH, false, min, 3, neg-1},
+        {CORE_MDU_MULHSU, false, min, neg, min},
+        {CORE_MDU_MULHU, false, neg, neg, neg-1},
+        {CORE_MDU_MUL, true, 0x1000040000000ULL, 2, 0xffffffff80000000ULL},
+    };
+    const Vector div[] = {
+        {CORE_MDU_DIV, false, min, neg, min},
+        {CORE_MDU_REM, false, min, neg, 0},
+        {CORE_MDU_DIV, false, neg-6, 3, neg-1},
+        {CORE_MDU_REM, false, neg-6, 3, neg},
+        {CORE_MDU_DIVU, false, neg, 2, min-1},
+        {CORE_MDU_REMU, false, neg, 2, 1},
+        {CORE_MDU_DIV, false, min, 0, neg},
+        {CORE_MDU_REM, false, min, 0, min},
+        {CORE_MDU_DIV, true, 0x80000000, neg, 0xffffffff80000000ULL},
+        {CORE_MDU_DIVU, true, neg, 1, neg},
+        {CORE_MDU_REMU, true, 0x80000001, 1ULL<<32, 0xffffffff80000001ULL},
+        {CORE_MDU_REM, true, 0xfffffffb, 2, neg},
+    };
+    // Simultaneous input, holes, wrapped tickets and coincident completions.
+    auto mul_valid = [](unsigned i) { return i < 32 && i % 7 != 3; };
+    auto div_valid = [](unsigned i) { return i < 32 && i != 13 && i != 18; };
+    for (unsigned t = 0; t < 45; ++t) {
+        Vector m = mul[t % 6], d = div[t % 12];
+        issue(mul_valid(t), CoreMathOp{neg-9+2*t, m.a, m.b, m.kind, m.word},
+              div_valid(t), CoreMathOp{neg-8+2*t, d.a, d.b, d.kind, d.word});
+        sim_nextcycle();
+        // issue writes the input registers on the first edge. The pipelines
+        // then advance by 3 and 12 more edges before their outputs are valid.
+        unsigned i = t - 3, j = t - 12;
+        check(product_ready() == mul_valid(i), "multiply valid or latency");
+        check(quotient_ready() == div_valid(j), "divide valid or latency");
+        if (mul_valid(i)) {
+            auto r = product_result();
+            check(r.ticket == neg-9+2*i && r.value == mul[i % 6].expected, "multiply data or ticket");
+        }
+        if (div_valid(j)) {
+            auto r = quotient_result();
+            check(r.ticket == neg-8+2*j && r.value == div[j % 12].expected, "divide data or ticket");
+        }
+    }
+    issue(true, CoreMathOp{}, true, CoreMathOp{});
+    sim_nextcycle();
+    sim_reset();
+    for (unsigned i = 0; i < 13; ++i) {
+        issue(false, CoreMathOp{}, false, CoreMathOp{});
+        sim_nextcycle();
+        check(!product_ready() && !quotient_ready(), "reset did not flush the pipes");
+    }
+    std::printf("PASS MDU RV64M corner cases, 3/12-cycle latency, bubbles and reset\n");
+}

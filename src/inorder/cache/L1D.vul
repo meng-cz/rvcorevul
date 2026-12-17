@@ -1,0 +1,224 @@
+#pragma once
+
+#include "../../header.uh"
+
+INTERFACE() {
+    PARAMETER(SETS, 16);
+    PARAMETER(BEAT_BYTES, 16);
+    PARAMETER(LOOKUP_CYCLES, 1);
+    PARAMETER(REQUEST_CYCLES, 1);
+    PARAMETER(REFILL_CYCLES, 1);
+
+    SERVICE(access, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+            ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata);
+    REQUEST(lower_request, handshake=true, ARG(uint64_t) addr, ARG(bool) writeback);
+    REQUEST(lower_read, handshake=true, RESP(Int<BEAT_BYTES * 8>) beat);
+    REQUEST(lower_write, handshake=true, ARG(Int<BEAT_BYTES * 8>) beat);
+    REQUEST(lower_ack, handshake=true);
+    SERVICE(probe_instruction, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+    SERVICE(probe_ipte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+    SERVICE(probe_dpte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data);
+    QUERY(stats, CacheStats);
+}
+
+REGISTER(entries, CacheEntry, dims=[SETS * CACHE_L1_WAYS]);
+REGISTER(next_way, uint8_t, dims=[SETS]);
+REGISTER(phase, CachePhase);
+REGISTER(address, uint64_t);
+REGISTER(store, bool);
+REGISTER(store_word, uint64_t);
+REGISTER(store_mask, uint8_t);
+REGISTER(wait_cycles, uint32_t);
+REGISTER(slot, uint32_t);
+REGISTER(buffer, CacheLine);
+REGISTER(beat_index, uint32_t);
+REGISTER(result_word, uint64_t);
+REGISTER(hits, uint64_t);
+REGISTER(misses, uint64_t);
+REGISTER(refills, uint64_t);
+REGISTER(writebacks, uint64_t);
+REGISTER(rx_beats, uint64_t);
+REGISTER(tx_beats, uint64_t);
+
+SERVICE(access, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+        ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata) {
+    done = false;
+    rdata = 0;
+    if (cache_phase_is(phase.get(), CachePhase::Idle)) {
+        address.setnext(addr);
+        store.setnext(write);
+        store_word.setnext(wdata);
+        store_mask.setnext(wmask);
+        wait_cycles.setnext(LOOKUP_CYCLES - 1);
+        phase.setnext(CachePhase::Lookup);
+    } else if (cache_phase_is(phase.get(), CachePhase::Ready) &&
+               addr == address.get() && write == store.get() &&
+               (!write || (wdata == store_word.get() && wmask == store_mask.get()))) {
+        done = true;
+        rdata = result_word.get();
+        phase.setnext(CachePhase::Idle);
+    }
+}
+
+// Read-only snoop ports. The victim remains valid until writeback completes.
+SERVICE(probe_instruction, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data) {
+    uint64_t line = cache_line_base(addr);
+    uint32_t base = cache_set(line, SETS) * CACHE_L1_WAYS;
+    hit = false;
+    data = 0;
+    for (uint32_t way = 0; way < CACHE_L1_WAYS; ++way) {
+        CacheEntry entry = entries[base + way];
+        if (entry.valid && entry.address == line) {
+            hit = true;
+            data = entry.line;
+        }
+    }
+}
+
+SERVICE(probe_ipte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data) {
+    uint64_t line = cache_line_base(addr);
+    uint32_t base = cache_set(line, SETS) * CACHE_L1_WAYS;
+    hit = false;
+    data = 0;
+    for (uint32_t way = 0; way < CACHE_L1_WAYS; ++way) {
+        CacheEntry entry = entries[base + way];
+        if (entry.valid && entry.address == line) {
+            hit = true;
+            data = entry.line;
+        }
+    }
+}
+
+SERVICE(probe_dpte, ARG(uint64_t) addr, RESP(bool) hit, RESP(CacheLine) data) {
+    uint64_t line = cache_line_base(addr);
+    uint32_t base = cache_set(line, SETS) * CACHE_L1_WAYS;
+    hit = false;
+    data = 0;
+    for (uint32_t way = 0; way < CACHE_L1_WAYS; ++way) {
+        CacheEntry entry = entries[base + way];
+        if (entry.valid && entry.address == line) {
+            hit = true;
+            data = entry.line;
+        }
+    }
+}
+
+TICK_IMPL() {
+    CachePhase current = phase.get();
+    if (cache_phase_is(current, CachePhase::Lookup)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+            return;
+        }
+        uint64_t line_addr = cache_line_base(address.get());
+        uint32_t set = cache_set(line_addr, SETS);
+        uint32_t base = set * CACHE_L1_WAYS;
+        uint32_t hit = CACHE_L1_WAYS;
+        uint32_t empty = CACHE_L1_WAYS;
+        for (uint32_t way = 0; way < CACHE_L1_WAYS; ++way) {
+            if (entries[base + way].valid) {
+                if (entries[base + way].address == line_addr) hit = way;
+            } else if (empty == CACHE_L1_WAYS) {
+                empty = way;
+            }
+        }
+        if (hit != CACHE_L1_WAYS) {
+            CacheEntry entry = entries[base + hit];
+            result_word.setnext(cache_read_word(entry.line, address.get()));
+            if (store.get() && store_mask.get() != 0U) {
+                entry.line = cache_write_word(entry.line, address.get(), store_word.get(), store_mask.get());
+                entry.dirty = true;
+                entries.setnext(base + hit, entry);
+            }
+            hits.setnext(hits + 1ULL);
+            phase.setnext(CachePhase::Ready);
+        } else {
+            uint32_t way = empty == CACHE_L1_WAYS ? next_way[set] : empty;
+            uint32_t index = base + way;
+            slot.setnext(index);
+            misses.setnext(misses + 1ULL);
+            wait_cycles.setnext(REQUEST_CYCLES - 1);
+            phase.setnext(entries[index].valid && entries[index].dirty
+                          ? CachePhase::RequestWriteback : CachePhase::RequestRead);
+        }
+    } else if (cache_phase_is(current, CachePhase::RequestRead) ||
+               cache_phase_is(current, CachePhase::RequestWriteback)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+        } else {
+            bool writeback = cache_phase_is(current, CachePhase::RequestWriteback);
+            uint32_t victim_slot = slot.get();
+            uint64_t target = writeback ? entries[victim_slot].address : cache_line_base(address.get());
+            if (lower_request(target, writeback)) {
+                beat_index.setnext(0);
+                if (writeback) {
+                    phase.setnext(CachePhase::SendWriteback);
+                } else {
+                    buffer.setnext(CacheLine(0));
+                    phase.setnext(CachePhase::ReceiveLine);
+                }
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::SendWriteback)) {
+        uint32_t index = beat_index.get();
+        uint32_t victim_slot = slot.get();
+        Int<BEAT_BYTES * 8> beat = entries[victim_slot].line >> (index * BEAT_BYTES * 8U);
+        if (lower_write(beat)) {
+            tx_beats.setnext(tx_beats + 1ULL);
+            if (index + 1U == CACHE_LINE_BYTES / BEAT_BYTES) {
+                phase.setnext(CachePhase::WaitWriteback);
+            } else {
+                beat_index.setnext(index + 1U);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::WaitWriteback)) {
+        if (lower_ack()) {
+            writebacks.setnext(writebacks + 1ULL);
+            wait_cycles.setnext(REQUEST_CYCLES - 1);
+            phase.setnext(CachePhase::RequestRead);
+        }
+    } else if (cache_phase_is(current, CachePhase::ReceiveLine)) {
+        Int<BEAT_BYTES * 8> beat = 0;
+        if (lower_read(beat)) {
+            uint32_t index = beat_index.get();
+            buffer.setnext(buffer.get() | (CacheLine(beat) << (index * BEAT_BYTES * 8U)));
+            rx_beats.setnext(rx_beats + 1ULL);
+            if (index + 1U == CACHE_LINE_BYTES / BEAT_BYTES) {
+                wait_cycles.setnext(REFILL_CYCLES - 1);
+                phase.setnext(CachePhase::Refill);
+            } else {
+                beat_index.setnext(index + 1U);
+            }
+        }
+    } else if (cache_phase_is(current, CachePhase::Refill)) {
+        if (wait_cycles.get() != 0U) {
+            wait_cycles.setnext(wait_cycles.get() - 1U);
+            return;
+        }
+        CacheEntry entry{};
+        entry.valid = true;
+        entry.address = cache_line_base(address.get());
+        entry.line = buffer.get();
+        result_word.setnext(cache_read_word(entry.line, address.get()));
+        if (store.get() && store_mask.get() != 0U) {
+            entry.line = cache_write_word(entry.line, address.get(), store_word.get(), store_mask.get());
+            entry.dirty = true;
+        }
+        uint32_t index = slot.get();
+        entries.setnext(index, entry);
+        next_way.setnext(index / CACHE_L1_WAYS, (index + 1U) % CACHE_L1_WAYS);
+        refills.setnext(refills + 1ULL);
+        phase.setnext(CachePhase::Ready);
+    }
+}
+
+QUERY(stats, CacheStats) {
+    CacheStats result{};
+    result.hits = hits;
+    result.misses = misses;
+    result.refills = refills;
+    result.writebacks = writebacks;
+    result.rx_beats = rx_beats;
+    result.tx_beats = tx_beats;
+    return result;
+}

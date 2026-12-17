@@ -1,0 +1,218 @@
+#pragma once
+#include "../header.uh"
+
+// Pure retirement transition. The core publishes the resulting CSRs together
+// with the other architectural state, never at rename or speculative issue.
+INTERFACE() {
+    SERVICE(step, ARG(CoreCsrs) current, ARG(CoreSystemIn) action, RESP(CoreSystemOut) result);
+}
+
+CONFIG(S_WRITABLE, 0xc6122);   // MXR SUM FS SPP SPIE SIE
+CONFIG(M_WRITABLE, 0x7e79aa);  // also TSR TW TVM MPRV MPP MPIE MIE
+CONFIG(S_IRQS, 0x222);
+CONFIG(ALL_IRQS, 0xaaa);
+// Fixed IALIGN=16 precludes instruction-address-misaligned traps.
+CONFIG(DELEGATABLE_EXCEPTIONS, 0xb3fe);
+
+HELPER() {
+inline uint64_t status_value(const CoreCsrs &p, bool supervisor) {
+    uint64_t sd = (p.status & 0x6000) == 0x6000 ? 1ULL << 63 : 0;
+    uint64_t xlen = supervisor ? 2ULL << 32 : 10ULL << 32;
+    return sd | xlen | (p.status & (supervisor ? S_WRITABLE : M_WRITABLE));
+}
+
+inline uint64_t vector_value(uint64_t value) {
+    return (value & 3) < 2 ? value : value & ~3ULL;
+}
+
+inline void access_csr(const CoreSystemIn &a, CoreSystemOut &out) {
+    CoreCsrs p = out.state;
+    uint32_t addr = a.inst >> 20;
+    uint32_t op = (a.inst >> 12) & 3;
+    uint32_t rs = (a.inst >> 15) & 31;
+    bool write = op == 1 || rs != 0;
+    bool illegal = ((addr >> 8) & 3) > p.mode || (write && (addr >> 10) == 3);
+    uint64_t old = 0;
+    uint64_t pending = p.mip | a.pins;
+    if (addr >= 1 && addr <= 3) {
+        if (!(p.status & 0x6000)) illegal = true;
+        old = addr == 1 ? a.fcsr & 31 : addr == 2 ? a.fcsr >> 5 : a.fcsr;
+    } else if (addr == 0x100) old = status_value(p, true);
+    else if (addr == 0x104) old = p.mie & p.mideleg;
+    else if (addr == 0x105) old = p.stvec;
+    else if (addr == 0x106) old = p.scounteren;
+    else if (addr == 0x10a) old = p.sfiom;
+    else if (addr == 0x140) old = p.sscratch;
+    else if (addr == 0x141) old = p.sepc;
+    else if (addr == 0x142) old = p.scause;
+    else if (addr == 0x143) old = p.stval;
+    else if (addr == 0x144) old = pending & p.mideleg;
+    else if (addr == 0x180) {
+        if (p.mode == 1 && (p.status & (1U << 20))) illegal = true;
+        old = p.satp;
+    } else if (addr == 0x300) old = status_value(p, false);
+    else if (addr == 0x301) old = 0x800000000014112dULL; // RV64IMAFDC, S, U
+    else if (addr == 0x302) old = p.medeleg;
+    else if (addr == 0x303) old = p.mideleg;
+    else if (addr == 0x304) old = p.mie;
+    else if (addr == 0x305) old = p.mtvec;
+    else if (addr == 0x306) old = p.mcounteren;
+    else if (addr == 0x30a) old = p.mfiom;
+    else if (addr == 0x340) old = p.mscratch;
+    else if (addr == 0x341) old = p.mepc;
+    else if (addr == 0x342) old = p.mcause;
+    else if (addr == 0x343) old = p.mtval;
+    else if (addr == 0x344) old = pending;
+    else if (addr == 0xb00) old = a.cycles;
+    else if (addr == 0xb02) old = a.retired;
+    else if (addr >= 0xc00 && addr <= 0xc1f) {
+        uint32_t bit = 1U << (addr & 31);
+        if (p.mode < 3 && !(p.mcounteren & bit)) illegal = true;
+        if (p.mode == 0 && !(p.scounteren & bit)) illegal = true;
+        if (addr == 0xc00) old = a.cycles;
+        else if (addr == 0xc01) old = a.time;
+        else if (addr == 0xc02) old = a.retired;
+        // HPM3..31 have no events and their counter-enable bits are zero.
+    } else if ((addr >= 0xb03 && addr <= 0xb1f) || (addr >= 0x323 && addr <= 0x33f) ||
+               (addr >= 0xf11 && addr <= 0xf15) || addr == 0x320) old = 0;
+    else illegal = true;
+
+    if (illegal) {
+        out.fault = CORE_ERR_ILLEGAL_INSTRUCTION;
+        return;
+    }
+    out.result = old;
+    if (!write) return;
+    uint64_t src = (a.inst & 0x4000) ? rs : a.source;
+    // External SEIP participates in the CSR read but not the RMW feedback.
+    uint64_t base = addr == 0x344 ? p.mip : old;
+    uint64_t val = op == 1 ? src : op == 2 ? base | src : base & ~src;
+    if (addr >= 1 && addr <= 3) {
+        if (addr == 1) out.fcsr = (a.fcsr & 224) | (val & 31);
+        else if (addr == 2) out.fcsr = (a.fcsr & 31) | ((val & 7) << 5);
+        else out.fcsr = val & 255;
+        p.status |= 0x6000;
+    } else if (addr == 0x100) p.status = (p.status & ~uint64_t(S_WRITABLE)) | (val & S_WRITABLE);
+    else if (addr == 0x104) p.mie = (p.mie & ~p.mideleg) | (val & p.mideleg);
+    else if (addr == 0x105) p.stvec = vector_value(val);
+    else if (addr == 0x106) p.scounteren = val & 7;
+    // The LSU already orders FENCE and atomics across both RAM and I/O.
+    // With Sv39/Sv48 the two FIOM bits must still be writable independently.
+    else if (addr == 0x10a) p.sfiom = (val & 1) != 0;
+    else if (addr == 0x140) p.sscratch = val;
+    else if (addr == 0x141) p.sepc = val & ~1ULL;
+    else if (addr == 0x142) p.scause = val;
+    else if (addr == 0x143) p.stval = val;
+    else if (addr == 0x144) {
+        uint64_t mask = p.mideleg & 2;
+        p.mip = (p.mip & ~mask) | (val & mask);
+    } else if (addr == 0x180) {
+        // Unsupported MODE discards the entire write, including ASID and PPN.
+        uint32_t mode = val >> 60;
+        if (mode == 0) p.satp = 0;
+        if (mode == 8 || mode == 9) p.satp = val;
+    } else if (addr == 0x300) {
+        p.status = val & M_WRITABLE;
+        if ((p.status & 0x1800) == 0x1000) p.status &= ~0x1800ULL;
+    } else if (addr == 0x302) p.medeleg = val & DELEGATABLE_EXCEPTIONS;
+    else if (addr == 0x303) p.mideleg = val & S_IRQS;
+    else if (addr == 0x304) p.mie = val & ALL_IRQS;
+    else if (addr == 0x305) p.mtvec = vector_value(val);
+    else if (addr == 0x306) p.mcounteren = val & 7;
+    else if (addr == 0x30a) p.mfiom = (val & 1) != 0;
+    else if (addr == 0x340) p.mscratch = val;
+    else if (addr == 0x341) p.mepc = val & ~1ULL;
+    else if (addr == 0x342) p.mcause = val;
+    else if (addr == 0x343) p.mtval = val;
+    else if (addr == 0x344) p.mip = val & S_IRQS;
+    else if (addr == 0xb00) out.cycles = val;
+    else if (addr == 0xb02) out.retired = val - 1; // retirement adds one
+    out.state = p;
+    // Discard packets decoded with obsolete translation or permission state.
+    if (addr == 0x180 || addr == 0x100 || addr == 0x300) out.redirect = true;
+}
+
+inline void system_op(const CoreSystemIn &a, CoreSystemOut &out) {
+    CoreCsrs p = out.state;
+    uint32_t x = a.inst;
+    if ((x & 0x3000) != 0) {
+        access_csr(a, out);
+        return;
+    }
+    if (x == 0x30200073 && p.mode == 3) {
+        p.mode = (p.status >> 11) & 3;
+        p.status = (p.status & ~0x1888ULL) | ((p.status & 128) >> 4) | 128;
+        if (p.mode != 3) p.status &= ~(1ULL << 17);
+        out.target = p.mepc;
+        out.redirect = true;
+    } else if (x == 0x10200073 && (p.mode == 3 || (p.mode == 1 && !(p.status & (1U << 22))))) {
+        p.mode = (p.status >> 8) & 1;
+        p.status = (p.status & ~0x20122ULL) | ((p.status & 32) >> 4) | 32;
+        out.target = p.sepc;
+        out.redirect = true;
+    } else if ((x & 0xfe007fffU) == 0x12000073U &&
+               (p.mode == 3 || (p.mode == 1 && !(p.status & (1U << 20))))) {
+        // Over-fence every ASID and VA. The LSU has drained at this point.
+        out.redirect = true;
+    } else if (x == 0x10500073 && (p.mode == 3 || (p.mode == 1 && !(p.status & (1U << 21))))) {
+        // A non-stalling implementation of WFI is permitted.
+    } else out.fault = CORE_ERR_ILLEGAL_INSTRUCTION;
+    out.state = p;
+}
+
+inline uint8_t cause_of(uint8_t fault, uint8_t mode) {
+    if (fault == CORE_ERR_ILLEGAL_INSTRUCTION) return 2;
+    if (fault == CORE_ERR_INSTRUCTION_MISALIGNED) return 0;
+    if (fault == CORE_ERR_LOAD_MISALIGNED) return 4;
+    if (fault == CORE_ERR_STORE_MISALIGNED) return 6;
+    if (fault == TRAP_BREAKPOINT) return 3;
+    if (fault == TRAP_ECALL) return 8 + mode;
+    if (fault == TRAP_I_ACCESS) return 1;
+    if (fault == TRAP_L_ACCESS) return 5;
+    if (fault == TRAP_S_ACCESS) return 7;
+    return fault;
+}
+
+inline void enter_trap(const CoreSystemIn &a, CoreSystemOut &out) {
+    CoreCsrs p = out.state;
+    bool interrupt = a.irq != 0;
+    uint8_t code = interrupt ? a.irq : cause_of(out.fault, p.mode);
+    uint64_t cause = (uint64_t(interrupt) << 63) | code;
+    uint64_t delegate = interrupt ? p.mideleg : p.medeleg;
+    bool supervisor = p.mode < 3 && (delegate & (1ULL << code)) != 0;
+    uint64_t tval = out.fault == CORE_ERR_ILLEGAL_INSTRUCTION ? a.raw : a.value;
+    if (out.fault == TRAP_BREAKPOINT) tval = a.pc;
+    if (interrupt || out.fault == TRAP_ECALL) tval = 0;
+    if (supervisor) {
+        p.sepc = a.pc & ~1ULL;
+        p.scause = cause;
+        p.stval = tval;
+        p.status = (p.status & ~0x122ULL) | ((p.status & 2) << 4) | (uint64_t(p.mode) << 8);
+        p.mode = 1;
+    } else {
+        p.mepc = a.pc & ~1ULL;
+        p.mcause = cause;
+        p.mtval = tval;
+        p.status = (p.status & ~0x1888ULL) | ((p.status & 8) << 4) | (uint64_t(p.mode) << 11);
+        p.mode = 3;
+    }
+    uint64_t vector = supervisor ? p.stvec : p.mtvec;
+    out.target = (vector & ~3ULL) + ((interrupt && (vector & 1)) ? uint64_t(code) * 4 : 0);
+    out.redirect = true;
+    out.tval = tval;
+    out.state = p;
+}
+}
+
+SERVICE(step, ARG(CoreCsrs) current, ARG(CoreSystemIn) action, RESP(CoreSystemOut) result) {
+    CoreSystemOut out{};
+    out.state = current;
+    out.target = action.pc + 4;
+    out.cycles = action.cycles;
+    out.retired = action.retired;
+    out.fcsr = action.fcsr;
+    out.fault = action.fault;
+    if (action.system) system_op(action, out);
+    if (out.fault || action.irq) enter_trap(action, out);
+    result = out;
+}

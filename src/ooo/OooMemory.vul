@@ -1,0 +1,47 @@
+#pragma once
+#include "../header.uh"
+#include "LSU.vul"
+#include "../common/PageWalker.vul"
+
+INTERFACE() {
+    PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(IO_BASE, 268435456);
+    REQUEST(dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    REQUEST(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+            ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted);
+    REQUEST(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data);
+    QUERY(stats, OooLsuStats);
+    SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
+            RESP(OooMemoryEvents) events, RESP(uint32_t) index, RESP(CorePhysical) physical);
+}
+
+CHILD_INSTANCE(PageWalker, dwalk, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(dwalk, pte, dpte);
+USE_CHILD_SERVICE(dwalk, translate, translate_data, ARG(CoreTranslate) req, RESP(CorePhysical) result);
+CHILD_INSTANCE(LSU, lsu, PARAM(RAM_BYTES)=RAM_BYTES);
+CONNECT_CR_R(lsu, dmem, dmem);
+CONNECT_CR_R(lsu, dmem_response, dmem_response);
+USE_CHILD_SERVICE(lsu, step, memory_step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events);
+USE_CHILD_QUERY(lsu, stats, memory_stats, OooLsuStats);
+QUERY(stats, OooLsuStats) { return memory_stats(); }
+
+SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
+            RESP(OooMemoryEvents) events, RESP(uint32_t) index, RESP(CorePhysical) physical) {
+    memory_step(window, events);
+    // The LSU sees only translated addresses. Walk the oldest outstanding
+    // virtual address in parallel, using modular ages across ticket wrap.
+    uint32_t walk_age = OOO_ROB_SIZE;
+    for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
+        uint32_t age = ooo_slot(i - window.head);
+        if (window.ops[i].translate && age < window.tail - window.head && age < walk_age)
+            walk_age = age;
+    }
+    uint32_t i = ooo_slot(window.head + walk_age);
+    const auto mem = window.ops[i];
+    CoreTranslate data = request;
+    data.valid = walk_age < OOO_ROB_SIZE;
+    data.va = mem.address;
+    data.store = mem.store || (mem.atomic && mem.kind != 2);
+    translate_data(data, physical);
+    index = i;
+}

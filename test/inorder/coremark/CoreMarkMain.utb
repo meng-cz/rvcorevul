@@ -1,0 +1,56 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+
+#include "../../CoreMarkHarness.hpp"
+#include "../../../src/header.uh"
+
+TOP("../../../src/inorder/CoreDynamic.vul");
+PROJECT("../../../src");
+
+GLOBAL() {
+    CoreMarkHarness coremark;
+    std::array<uint32_t, CoreMarkHarness::MemoryBytes / 4> instruction_memory{};
+}
+
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+
+SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint32_t) inst) {
+    if ((addr & 3ULL) != 0ULL || addr >= CoreMarkHarness::MemoryBytes) {
+        std::fprintf(stderr,
+                     "CoreMark instruction fetch is outside the 128 KiB image space: 0x%016llx\n",
+                     static_cast<unsigned long long>(addr));
+        std::exit(1);
+    }
+    inst = instruction_memory[addr >> 2U];
+}
+
+SERVICE(dmem, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+        ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
+    if (addr == CoreMarkHarness::DoneAddress) {
+        coremark.complete(write, wdata, wmask);
+        rdata = 0;
+    } else {
+        rdata = coremark.read_word(addr);
+        if (write) coremark.write_word(addr, wdata, wmask);
+    }
+}
+
+QUERY(status, CoreStatus);
+QUERY(branch_stats, BranchPredictorStats);
+
+SIMULATION() {
+    size_t image_size = coremark.load_image();
+    instruction_memory.fill(0);
+    for (size_t offset = 0; offset < image_size; ++offset) {
+        instruction_memory[offset >> 2U] |=
+            static_cast<uint32_t>(coremark.image_byte(offset)) << ((offset & 3U) * 8U);
+    }
+    for (size_t index = (image_size + 3U) >> 2U; index < instruction_memory.size(); ++index) {
+        instruction_memory[index] = 0x00000013U;
+    }
+
+    coremark.run([&]() { sim_reset(); }, [&]() { sim_nextcycle(); },
+                 [&]() { return status(); }, [&]() { return branch_stats(); });
+}

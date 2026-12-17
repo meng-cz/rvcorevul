@@ -1,0 +1,53 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/common/FPDivSqrt.vul");
+PROJECT("../../src");
+
+REQUEST(s1input, handshake=true, ARG(bool) square_root, ARG(bool) sign,
+        ARG(Int<64>) significand_a, ARG(Int<64>) significand_b, ARG(int32_t) scale);
+REQUEST(sNoutput, handshake=true, RESP(bool) sign, RESP(Int<256>) magnitude, RESP(int32_t) scale);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL FPDivSqrt %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    const uint64_t one = 1ULL << 52;
+    auto run = [&](bool root, uint64_t a, uint64_t b, int32_t scale_in,
+                   Int<256> expected, int32_t expected_scale) {
+        check(s1input(root, !root, Int<64>(a), Int<64>(b), scale_in), "idle request rejected");
+        sim_nextcycle();
+        bool sign = false;
+        Int<256> magnitude = 0;
+        int32_t scale = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            check(!sNoutput(sign, magnitude, scale), "early result");
+            check(!s1input(false, false, Int<64>(1), Int<64>(1), 0), "accepted while busy");
+            sim_nextcycle();
+        }
+        check(sNoutput(sign, magnitude, scale), "missing result after 64 steps");
+        check(sign == !root && scale == expected_scale && magnitude == expected,
+              "normalization, scale, sign or sticky bit");
+        sim_nextcycle();
+        check(!sNoutput(sign, magnitude, scale), "response repeated");
+        sim_nextcycle();
+    };
+    run(false, one, one, 0, Int<256>(1) << 64U, -64);
+    run(false, 1, one, 0, Int<256>(1) << 64U, -116);
+    run(false, one, 3ULL<<51, 0, Int<256>(0xaaaaaaaaaaaaaaabULL), -64);
+    run(true, one, one, -52, Int<256>(1) << 58U, -58);
+    run(true, one, one, -50, Int<256>(1) << 58U, -57);
+    check(s1input(false, false, Int<64>(1), Int<64>(1), 0), "restart");
+    sim_nextcycle();
+    sim_reset();
+    run(false, one, one, 3, Int<256>(1) << 64U, -61);
+    std::printf("PASS FPDivSqrt 64 iterations, normalization, sticky quotient, busy and reset\n");
+}

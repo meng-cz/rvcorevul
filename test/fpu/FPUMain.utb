@@ -10,7 +10,7 @@
 
 #include "../../src/header.uh"
 
-TOP("../../src/fpu/FPU.vul");
+TOP("../../src/common/FPU.vul");
 PROJECT("../../src");
 
 REQUEST(s1input, handshake=true,
@@ -182,6 +182,15 @@ SIMULATION() {
         run(fused(fma_opcodes[i], false, FP_RM_RNE), fbits(2.0f), fbits(3.0f), fbits(4.0f), 0,
             fbits(fma_expected_s[i]), 0);
     }
+
+    // Subnormal inputs, zero-product alignment and tininess at the boundary.
+    run(opfp(0x0d, 0, 0), 0x0010000000000000ULL, 1, 0, 0, dbits(4503599627370496.0), 0);
+    run(opfp(0x0c, 0, 0), 0xffffffff00800000ULL, 0xffffffff00000001ULL, 0, 0,
+        fbits(8388608.0f), 0);
+    run(opfp(0x2d, 0, 0), 2, 0, 0, 0, 0x1e66a09e667f3bcdULL, FP_FFLAG_NX);
+    run(fused(0x43, true, 0), 0, 0x7fefffffffffffffULL, 1, 0, 1, 0);
+    run(opfp(0x09, 0, 0), 0x0010000000000000ULL, 0x3fefffffffffffffULL, 0, 0,
+        0x0010000000000000ULL, FP_FFLAG_UF | FP_FFLAG_NX);
 
     // IEEE-754 special values, canonical NaNs, signed zero, and flags.
     run(opfp(0x01, 0, 0), 0x7ff0000000000000ULL, 0xfff0000000000000ULL, 0, 0,

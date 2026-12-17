@@ -1,0 +1,63 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooRename.vul");
+PROJECT("../../src");
+
+REQUEST(step, ARG(OooRegWrite) older, ARG(OooRegWrite) younger, ARG(bool) flush,
+        ARG(uint64_t) tail, ARG(bool) allocate, ARG(OooPacket) packet,
+        RESP(OooEntry) first, RESP(OooEntry) second);
+QUERY(registers, CoreRegisterFile);
+QUERY(float_registers, CoreFloatRegisterFile);
+
+SIMULATION() {
+    sim_reset();
+    OooEntry a{}, b{};
+    auto cycle = [&](OooPacket packet, uint64_t tail, OooRegWrite older = {},
+                     OooRegWrite younger = {}, bool flush = false) {
+        step(older, younger, flush, tail, true, packet, a, b);
+        sim_nextcycle();
+    };
+    // Two addi x5,x5,1 straddle the wrap from ticket UINT64_MAX to 0.
+    OooPacket pair{};
+    pair.pair = true;
+    pair.first.dec = core_decode(0x00128293);
+    pair.second = pair.first;
+    cycle(pair, ~0ULL);
+    if (a.a.tag || a.dst != 5 || b.a.tag != OOO_ROB_SIZE || b.dst != 5) std::exit(1);
+
+    // A retiring older version must leave the younger mapping intact.
+    OooPacket read{};
+    read.first.dec = core_decode(0x00028013); // addi x0,x5,0
+    cycle(read, 1, {5, OOO_ROB_SIZE, 41});
+    if (registers()[5] != 41 || a.dst || a.a.tag != 1) std::exit(2);
+    cycle(read, 2, {5, 1, 42});
+    if (a.a.tag || a.a.value != 42 || registers()[0]) std::exit(3);
+
+    // f0 is a writable name independent of x0, also for the third source.
+    pair.first.dec = core_decode(0xf2000053);  // fmv.d.x f0,x0
+    pair.second.dec = core_decode(0x020000c3); // fmadd.d f1,f0,f0,f0
+    cycle(pair, 3);
+    if (a.dst != 32 || a.a.tag || b.a.tag != 4 || b.b.tag != 4 || b.c.tag != 4) std::exit(4);
+
+    // Commit the previous pair and allocate two more writes to f0.
+    read.first.dec = pair.second.dec;
+    pair.second = pair.first;
+    cycle(pair, 5, {32, 4, 12}, {33, 5, 34});
+    if (float_registers()[0] != 12 || float_registers()[1] != 34) std::exit(5);
+    cycle(read, 7);
+    if (a.a.tag != 7 || a.b.tag != 7 || a.c.tag != 7) std::exit(6);
+
+    // The last committed write wins. Recovery retains the retired value
+    // but drops the speculative f1 mapping created by the previous read.
+    cycle(pair, 8, {32, 6, 99}, {32, 7, 100}, true);
+    if (float_registers()[0] != 100 || registers()[5] != 42 || a.dst || b.dst) std::exit(7);
+    read.first.dec = core_decode(0x020080c3); // fmadd.d f1,f1,f0,f0
+    cycle(read, 8);
+    if (a.a.tag || a.b.tag || a.c.tag || a.a.value != 34 || a.c.value != 100) std::exit(8);
+    std::printf("PASS rename wrap, same-cycle retirement, WAW, f0 and flush\n");
+}

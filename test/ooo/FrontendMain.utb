@@ -1,0 +1,139 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/BranchFrontend.vul");
+PROJECT("../../src");
+
+REQUEST(step, ARG(OooControl) fetch, ARG(OooTraining) update,
+        ARG(bool) recover, RESP(OooForecast) prediction);
+QUERY(stats, OooPredictionStats);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *scenario) {
+        if (!ok) {
+            std::fprintf(stderr, "BranchFrontend failed %s\n", scenario);
+            std::exit(1);
+        }
+    };
+    auto cycle = [&](OooControl fetch, OooTraining update = {}, bool recover = false) {
+        OooForecast result{};
+        step(fetch, update, recover, result);
+        sim_nextcycle();
+        return result;
+    };
+    auto op = [](uint64_t pc) {
+        OooControl c{};
+        c.valid = true;
+        c.pc = pc;
+        c.sequential = pc + 4;
+        c.offset = 32;
+        return c;
+    };
+    auto retired = [](OooControl c, OooForecast p, uint64_t next, bool taken = true) {
+        OooTraining training{};
+        training.op = c;
+        training.prediction = p;
+        training.actual = next;
+        training.taken = taken;
+        return training;
+    };
+
+    sim_reset();
+    // Three indirect sites in one set. Same-cycle reads must see the old
+    // state and a third allocation must evict the oldest of the two ways.
+    auto jump = op(0x100);
+    jump.indirect = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        jump.pc = 0x100 + i * 256;
+        jump.sequential = jump.pc + 4;
+        auto first = cycle(jump);
+        check(!first.hit && first.next_pc == jump.sequential, "cold indirect");
+        cycle({}, retired(jump, first, 0x800 + 2 * i), true);
+        auto warm = cycle(jump);
+        check(warm.hit && warm.next_pc == 0x800 + 2 * i, "warm indirect");
+        cycle({}, retired(jump, warm, warm.next_pc));
+    }
+    jump.pc = 0x100;
+    check(!cycle(jump).hit, "BTB eviction");
+    jump.pc = 0x200;
+    check(cycle(jump).next_pc == 0x802, "BTB surviving way");
+
+    sim_reset();
+    auto call = op(0x80);
+    call.push = true;
+    auto ret = op(0x300);
+    ret.indirect = ret.pop = true;
+    ret.offset = 0;
+    check(!cycle(ret).ras, "empty RAS");
+    for (unsigned i = 0; i < 18; ++i) {
+        call.pc = 0x100 + 2 * i;
+        call.sequential = call.pc + 2;
+        cycle(call);
+    }
+    for (unsigned i = 18; i > 2; --i) {
+        auto p = cycle(ret);
+        check(p.ras && p.next_pc == 0x100 + 2 * i, "RAS wrap");
+    }
+    check(!cycle(ret).ras, "RAS overflow drops oldest");
+
+    sim_reset();
+    // An indirect call misses. Younger calls have wrapped and overwritten
+    // the speculative stack. Recover the *post-retirement* state.
+    call.indirect = true;
+    auto before = cycle(call);
+    auto wrong = op(0x400);
+    wrong.push = true;
+    for (int i = 0; i < 20; ++i) cycle(wrong);
+    cycle({}, retired(call, before, 0x780), true);
+    auto exchange = ret;
+    exchange.push = true;
+    exchange.offset = -3;
+    auto x = cycle(exchange);
+    check(x.ras && x.next_pc == call.sequential - 4, "pop before push and clear bit zero");
+    check(cycle(ret).next_pc == exchange.sequential, "coroutine link");
+    cycle({}, {}, true);
+    check(cycle(ret).next_pc == call.sequential, "restore committed stack");
+    check(!cycle(ret).ras && stats().total.prediction_count == 1, "discard younger calls");
+
+    sim_reset();
+    // A and B collide in the first tagged bank, but have distinct tags
+    // and bimodal indices. Their target equals fallthrough, keeping history
+    // zero without suppressing direction training.
+    auto a = op(0x2000);
+    auto b = op(0x2202);
+    a.conditional = b.conditional = true;
+    a.offset = b.offset = 4;
+    auto cold = cycle(a);
+    check(!cold.taken && !cold.provider, "cold direction");
+    auto bp = cycle(b, retired(a, cold, a.sequential));
+    auto stale = cycle(a, retired(b, bp, b.sequential));
+    check(stale.provider == 1 && stale.primary && stale.weak, "same-cycle bank read");
+    cycle({}, retired(a, stale, a.sequential, false));
+    auto current = cycle(b);
+    check(current.provider == 1 && current.primary, "avoid stale provider write");
+    check(stats().total.misprediction_count == 0 && stats().direction_misses == 3,
+          "direction and next PC accounting");
+
+    sim_reset();
+    // Force a taken history bit on a discarded path. Restoring path zero
+    // must find the original entry again, including after idle cycles.
+    a.offset = 32;
+    auto taken = cycle(a);
+    cycle({}, retired(a, taken, a.pc + a.offset), true);
+    for (int i = 0; i < 56; ++i) {
+        auto nt = cycle(b);
+        cycle({}, retired(b, nt, b.sequential, false));
+    }
+    auto trained = cycle(a);
+    check(trained.provider == 1 && trained.taken, "recover original history index");
+    check(!cycle(a).provider, "speculative history advances");
+    cycle({}, {}, true);
+    cycle({});
+    check(cycle(a).provider == 1, "restore history after flush");
+    check(stats().total.prediction_count == 57 && stats().recoveries == 2, "retired-only training");
+    std::printf("PASS BTB replacement, RAS wrap and recovery, TAGE history and provider replacement\n");
+}

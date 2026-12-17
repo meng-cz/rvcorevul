@@ -1,0 +1,57 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooDecode.vul");
+PROJECT("../../src");
+
+REQUEST(decode, ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
+        ARG(uint8_t) fault, RESP(OooPacket) decoded);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooDecode %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    auto packet = [&](uint64_t pc, uint64_t bytes, uint32_t half = 0, uint8_t fault = 0) {
+        OooPacket p{};
+        decode(pc, bytes, half, fault, p);
+        sim_nextcycle();
+        return p;
+    };
+    auto p = packet(0x82, 0x001080930085ULL); // c.addi x1,1 then addi x1,x1,1
+    check(p.pair && p.first.raw == 0x85 && p.first.dec.inst == 0x00108093 &&
+          p.first.fallthrough == 0x84 && p.second.pc == 0x84 &&
+          p.second.raw == 0x00108093 && p.second.fallthrough == 0x88, "16/32 pair");
+    p = packet(0x80, 0x900200000013ULL); // nop then c.ebreak
+    check(p.pair && p.second.pc == 0x84 && p.second.dec.inst == 0x00100073 &&
+          p.second.raw == 0x9002 && p.second.fallthrough == 0x86, "32/16 pair");
+    check(!packet(0, 0x008000ef).pair && !packet(0, 0x8082).pair &&
+          !packet(0, 0x00000463).pair, "control transfer must terminate packet");
+    check(packet(4088, 0x13).pair && !packet(4090, 0x13).pair &&
+          packet(4090, 1).pair && !packet(4092, 1).pair, "page boundary");
+    p = packet(4094, 0x1234, 0x0093);
+    check(!p.pair && p.first.high_half && p.first.raw == 0x12340093 &&
+          p.first.fallthrough == 4098, "split instruction");
+    p = packet(4094, 0x1234, 0x0093, TRAP_I_PAGE);
+    check(!p.pair && p.first.fetch_fault == TRAP_I_PAGE && p.first.pc == 4094 &&
+          p.first.high_half && !p.first.raw, "second-half fault");
+    check(!packet(0, 0).first.dec.legal && !packet(0, 0x4002).first.dec.legal &&
+          packet(0, 1).first.dec.legal, "reserved compressed encodings and NOP");
+
+    auto lr = packet(0, 0x100030af).first.dec;
+    check(lr.legal && lr.mem_width == 8 && lr.use_rs1 && !lr.use_rs2 && lr.writes_rd &&
+          !packet(0, 0x101030af).first.dec.legal && !packet(0, 0x100010af).first.dec.legal,
+          "LR width and reserved rs2");
+    auto csr = packet(0, 0x3400d173).first.dec; // csrrwi x2,mscratch,1
+    check(csr.is_system && csr.writes_rd && !csr.use_rs1 &&
+          packet(0, 0x34009173).first.dec.use_rs1 && packet(0, 0x100f).first.dec.is_fence,
+          "CSR immediate, register and fence classes");
+    std::printf("PASS OooDecode mixed lengths, control boundaries, faults, LR and CSR\n");
+}

@@ -1,0 +1,91 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/common/PageWalker.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    uint64_t entry = 0;
+    uint64_t address = 0;
+    unsigned reads = 0;
+}
+SERVICE(pte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    ++reads;
+    address = addr;
+    data = entry;
+}
+REQUEST(translate, ARG(CoreTranslate) req, RESP(CorePhysical) result);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL PageWalker %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    CoreTranslate req{};
+    req.valid = true;
+    req.mode = 1;
+    req.va = 0x40403128; // Sv39 indices 1, 2, 3
+    req.satp = (8ULL << 60) | 1;
+    auto cycle = [&](uint64_t addr, uint64_t bits, bool ready, unsigned fault = 0) {
+        unsigned prev = reads;
+        entry = bits;
+        CorePhysical out{};
+        translate(req, out);
+        sim_nextcycle();
+        check(reads == prev + (addr != 0) && (!addr || address == addr), "PTE port address/count");
+        check(out.ready == ready && out.fault == fault, "walk ready/fault");
+        return out.pa;
+    };
+    cycle(0x1008, 0x801, false);
+    cycle(0x2010, 0xc01, false);
+    check(cycle(0x3018, 0x1443, true) == 0x5128, "Sv39 leaf");
+    req.satp = (9ULL << 60) | 4;
+    cycle(0x4000, 0x401, false);
+    cycle(0x1008, 0x801, false);
+    req.valid = false;
+    cycle(0, 0, false);
+    req.valid = true;
+    cycle(0x4000, 0x401, false);
+    cycle(0x1008, 0x801, false);
+    cycle(0x2010, 0xc01, false);
+    check(cycle(0x3018, 0x1843, true) == 0x6128, "Sv48 restart after cancellation");
+
+    req.satp = (8ULL << 60) | 1;
+    req.va = 0x4128;
+    check(cycle(0x1000, 0x43, true) == req.va, "superpage offset");
+    for (uint64_t bad : {0ULL, 0x45ULL, 0x03ULL, 0x443ULL, 0x811ULL, (1ULL<<54)|0x43ULL})
+        cycle(0x1000, bad, true, TRAP_L_PAGE);
+    cycle(0x1000, 0x49, true, TRAP_L_PAGE); // execute only
+    req.mxr = true;
+    check(cycle(0x1000, 0x49, true) == req.va, "MXR");
+    cycle(0x1000, 0x5b, true, TRAP_L_PAGE);
+    req.sum = true;
+    cycle(0x1000, 0x5b, true);
+    req.fetch = true;
+    cycle(0x1000, 0x5b, true, TRAP_I_PAGE); // SUM does not allow S fetches
+    req.mode = 0;
+    cycle(0x1000, 0x5b, true);
+    req.fetch = false;
+    req.store = true;
+    cycle(0x1000, 0x57, true, TRAP_S_PAGE);
+    cycle(0x1000, 0xd7, true);
+    req.va = 1ULL<<38;
+    cycle(0, 0, true, TRAP_S_PAGE);
+    req.va = 0;
+    req.satp = (8ULL<<60) | 32;
+    cycle(0, 0, true, TRAP_S_ACCESS);
+    req.mode = 3;
+    req.store = false;
+    req.va = 0x10000000;
+    check(cycle(0, 0, true) == req.va, "M-mode physical MMIO");
+    req.fetch = true;
+    cycle(0, 0, true, TRAP_I_ACCESS);
+    std::printf("PASS PageWalker Sv39/Sv48, cancel, superpages, permissions and access faults\n");
+}

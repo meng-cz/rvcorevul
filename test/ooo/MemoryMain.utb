@@ -1,0 +1,89 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooMemory.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    unsigned walks = 0, requests = 0;
+    uint8_t load_id = 0;
+    bool reply = false;
+}
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    if (addr != 0x1000) std::exit(2);
+    ++walks;
+    data = 0x47; // readable and writable, accessed, not dirty
+}
+SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+        ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted) {
+    if (write || addr != 0x80 || mask != 255) std::exit(3);
+    ++requests;
+    accepted = requests != 1;
+    load_id = id;
+}
+SERVICE(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data) {
+    valid = reply;
+    id = load_id;
+    data = 0x8877665544332211ULL;
+}
+REQUEST(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
+        RESP(OooMemoryEvents) events, RESP(uint32_t) index, RESP(CorePhysical) physical);
+QUERY(stats, OooLsuStats);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooMemory %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    CoreTranslate req{};
+    req.mode = 1;
+    req.satp = (8ULL << 60) | 1;
+    OooMemoryWindow w{};
+    w.head = ~1ULL;
+    w.tail = 1;
+    auto &old = w.ops[14];
+    old.load = old.address_ready = true;
+    old.width = 8;
+    old.address = 0x80;
+    auto &lr = w.ops[15];
+    lr.atomic = lr.translate = true;
+    lr.kind = 2; // LR is a read, other AMOs require write permission.
+    lr.address = 0x3000;
+    auto &amo = w.ops[0];
+    amo.atomic = amo.translate = true;
+    amo.address = 0x4000;
+    w.ops[2].translate = true; // outside the live range
+    OooMemoryEvents ev{};
+    CorePhysical phys{};
+    uint32_t slot = 0;
+    auto tick = [&]() {
+        step(w, req, ev, slot, phys);
+        sim_nextcycle();
+    };
+    tick();
+    check(requests == 1 && !ev.started && walks == 1 && slot == 15 &&
+          phys.ready && !phys.fault && phys.pa == 0x3000, "rejected read with concurrent LR walk");
+    lr.translate = false;
+    lr.address_ready = true;
+    tick();
+    check(ev.started && ev.start_ticket == w.head && requests == 2 && slot == 0 &&
+          phys.ready && phys.fault == TRAP_S_PAGE, "read retry, age wrap and AMO permissions");
+    old.sent = true;
+    amo.translate = false;
+    reply = true;
+    tick();
+    check(ev.completed && ev.ticket == w.head && ev.value == 0x8877665544332211ULL &&
+          !phys.ready && walks == 2 && !ev.drained, "response and inactive slots");
+    reply = false;
+    w.head = w.tail;
+    tick();
+    check(ev.drained && requests == 2 && walks == 2 && !stats().stale, "drain after response");
+    std::printf("PASS OooMemory concurrent walk and LSU, age wrap, retry and LR/AMO permissions\n");
+}

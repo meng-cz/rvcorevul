@@ -1,0 +1,116 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooBackend.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    unsigned loads = 0;
+    uint8_t load_id = 0;
+    bool reply = false;
+}
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::exit(3); }
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
+SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+        ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted) {
+    if (write || addr || mask != 255 || loads++) {
+        std::fprintf(stderr, "FAIL unexpected memory request\n");
+        std::exit(4);
+    }
+    accepted = true;
+    load_id = id;
+}
+SERVICE(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data) {
+    valid = reply;
+    id = load_id;
+    data = 41;
+}
+
+REQUEST(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
+        RESP(CoreStatus) updated, RESP(CoreTranslate) instruction,
+        RESP(OooTraining) training, RESP(bool) redirect, RESP(bool) consume);
+QUERY(registers, CoreRegisterFile);
+QUERY(dual_issue, uint64_t);
+QUERY(dual_retire, uint64_t);
+QUERY(bypasses, uint64_t);
+QUERY(squashed, uint64_t);
+QUERY(stale_results, uint64_t);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooBackend %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    CoreStatus state{};
+    OooTraining train{};
+    bool redirect = false;
+    auto tick = [&](OooPacket input = {}) {
+        CoreStatus next{};
+        CoreTranslate translation{};
+        bool consumed = false;
+        step(state, input.first.raw != 0, input, next, translation, train, redirect, consumed);
+        sim_nextcycle();
+        check(next.cycle_count == state.cycle_count + 1 && !next.error_pending, "unexpected trap");
+        check(translation.mode == 3 && translation.fetch, "instruction translation context");
+        state = next;
+        return consumed;
+    };
+    auto inst = [](uint32_t bits, uint64_t pc) {
+        OooInstruction op{};
+        op.raw = bits;
+        op.dec = core_decode(bits);
+        op.pc = pc;
+        op.fallthrough = op.prediction.next_pc = pc + 4;
+        return op;
+    };
+    OooPacket load{};
+    load.first = inst(0x00003083, 0); // ld x1,0(x0)
+    check(tick(load), "first allocation");
+    OooPacket pair{};
+    pair.pair = true;
+    for (unsigned i = 0; i < 7; ++i) {
+        pair.first = inst(0x00110113, 4 + 8*i); // addi x2,x2,1
+        pair.second = inst(0x00118193, 8 + 8*i); // addi x3,x3,1
+        check(tick(pair), "allocation before full");
+    }
+    pair.first = inst(0x00108213, 60); // addi x4,x1,1 (wraps the ROB)
+    pair.second = inst(0x00120293, 64); // addi x5,x4,1
+    check(!tick(pair) && !tick(pair), "accepted half of a pair");
+    check(loads == 1 && !state.instret_count && !registers()[2], "retired across pending load");
+    reply = true;
+    check(tick(pair) && registers()[1] == 41, "retire and reuse slots in one cycle");
+    reply = false;
+    for (unsigned i = 0; i < 16; ++i) tick();
+    check(state.instret_count == 17 && registers()[2] == 7 && registers()[3] == 7 &&
+          registers()[4] == 42 && registers()[5] == 43 && dual_issue() && dual_retire(),
+          "wakeup, dual issue or same-packet dependency");
+
+    // An unresolved branch lets a wrong-path DIV launch before redirection.
+    sim_reset();
+    state = {};
+    loads = 0;
+    OooPacket branch{}, wrong{}, right{};
+    branch.first = inst(0x00108463, 4); // beq x1,x1,+8
+    wrong.first = inst(0x020041b3, 8);  // div x3,x0,x0
+    right.first = inst(0x00700193, 12); // addi x3,x0,7
+    check(tick(load) && tick(branch) && tick(wrong), "speculative allocation");
+    tick();
+    check(bypasses() && state.muldiv_busy && loads == 1, "DIV did not bypass blocked branch");
+    reply = true;
+    tick();
+    reply = false;
+    check(!tick(wrong) && redirect && train.op.valid && train.taken && train.actual == 12 &&
+          state.next_fetch_pc == 12 && squashed() == 1, "branch resolution and squash");
+    check(tick(right), "restart");
+    for (unsigned i = 0; i < 16; ++i) tick();
+    check(registers()[3] == 7 && stale_results() == 1 && state.instret_count == 3,
+          "stale result overwrote committed state");
+    std::printf("PASS OooBackend atomic allocation, wakeup, ROB wrap and stale completion\n");
+}

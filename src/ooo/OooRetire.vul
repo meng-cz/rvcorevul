@@ -1,0 +1,102 @@
+#pragma once
+#include "../header.uh"
+#include "../common/Privilege.vul"
+
+INTERFACE() {
+    SERVICE(step, ARG(CoreStatus) current, ARG(CoreCsrs) csrs, ARG(uint64_t) pins, ARG(uint8_t) irq,
+            ARG(bool) drained, ARG(uint64_t) used, ARG(uint64_t) restart,
+            ARG(OooEntry) head, ARG(OooEntry) second, RESP(OooRetirement) result);
+}
+
+REGISTER(clock_time, uint64_t);
+CHILD_INSTANCE(Privilege, system_unit);
+USE_CHILD_SERVICE(system_unit, step, system_step, ARG(CoreCsrs) current,
+          ARG(CoreSystemIn) action, RESP(CoreSystemOut) result);
+
+SERVICE(step, ARG(CoreStatus) current, ARG(CoreCsrs) csrs, ARG(uint64_t) pins, ARG(uint8_t) irq,
+            ARG(bool) drained, ARG(uint64_t) used, ARG(uint64_t) restart,
+            ARG(OooEntry) head, ARG(OooEntry) second, RESP(OooRetirement) result) {
+    OooRetirement out{};
+    CoreStatus s = current;
+    CoreCsrs p = csrs;
+    uint64_t ticks = clock_time.get() + 1;
+    clock_time.setnext(ticks);
+    ++s.cycle_count;
+    // error_pending is a one-cycle observation point for bare-metal tests.
+    // The hart itself always continues at the architectural trap vector.
+    s.error_pending = false;
+
+    // A pending interrupt can also arrive when the ROB is empty.
+    CoreSystemIn action{};
+    bool boundary = used != 0 && drained;
+    action.irq = drained ? irq : 0;
+    action.fault = boundary && !irq ? head.fault : 0;
+    action.system = boundary && !irq && !head.fault && head.issued && head.op.dec.is_system;
+    action.pc = used ? head.op.pc : restart;
+    action.inst = head.op.dec.inst;
+    action.raw = head.op.raw;
+    action.value = head.address;
+    action.source = head.a.value;
+    action.pins = pins;
+    action.cycles = s.cycle_count;
+    action.retired = s.instret_count;
+    action.time = ticks;
+    action.fcsr = (s.frm << 5) | s.fflags;
+    CoreSystemOut transition{};
+    system_step(p, action, transition);
+    p = transition.state;
+    s.cycle_count = transition.cycles;
+    s.instret_count = transition.retired;
+    s.frm = transition.fcsr >> 5;
+    s.fflags = transition.fcsr & 31;
+    out.system_done = action.system && !transition.fault;
+    out.system_value = transition.result;
+    if (transition.fault) {
+        s.error_pending = true;
+        s.error_code = transition.fault;
+        s.error_pc = head.op.pc;
+        s.error_inst = head.op.raw;
+        s.error_value = transition.tval;
+    }
+
+    bool redirect = transition.redirect;
+    if (redirect) s.next_fetch_pc = transition.target;
+    // Only inspect the two oldest entries. The ROB applies the resulting
+    // prefix in order, including the CSR result produced this cycle.
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        if (lane >= used) break;
+        OooEntry e = lane == 0 ? head : second;
+        const auto op = e.op;
+        const auto d = op.dec;
+        // Defer a second-lane fault until it is the oldest instruction.
+        if (irq || transition.fault || e.fault || (d.is_fence && !drained)) break;
+        if (!e.done && !(lane == 0 && out.system_done)) break;
+        s.fflags |= e.flags;
+        if (d.writes_frd || e.flags) p.status |= 0x6000;
+        ++out.retired;
+        ++s.instret_count;
+        // End a group at an externally observable write. In particular,
+        // observing a completion store must not also retire its successor.
+        if (d.is_store || core_atomic_op(d) || d.is_system) break;
+        if (ooo_control(d)) {
+            out.training.op = ooo_describe(op);
+            out.training.prediction = op.prediction;
+            out.training.actual = e.actual;
+            out.training.taken = e.taken;
+            if (e.actual != op.prediction.next_pc) {
+                redirect = true;
+                s.next_fetch_pc = e.actual;
+            }
+            break;
+        }
+        if (d.is_fence && (d.inst >> 12 & 7) == 1) {
+            redirect = true;
+            s.next_fetch_pc = op.fallthrough;
+            break;
+        }
+    }
+    out.state = s;
+    out.csrs = p;
+    out.redirect = redirect;
+    result = out;
+}

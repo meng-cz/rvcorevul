@@ -1,0 +1,74 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooFetch.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    uint64_t data = 0;
+    uint64_t address = 0;
+    unsigned reads = 0;
+}
+
+SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint64_t) bytes) {
+    ++reads;
+    address = addr;
+    bytes = data;
+}
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::exit(2); }
+
+REQUEST(step, ARG(CoreTranslate) request, ARG(OooTraining) training, ARG(bool) recover,
+        RESP(bool) valid, RESP(OooPacket) packet_out, RESP(uint64_t) next_pc);
+QUERY(stats, OooPredictionStats);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooFetch %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    OooPacket packet{};
+    OooTraining training{};
+    uint64_t next = 0;
+    auto fetch = [&](uint64_t pc, uint64_t bits, bool enabled = true, bool flush = false) {
+        CoreTranslate req{};
+        req.valid = enabled;
+        req.fetch = true;
+        req.va = pc;
+        req.mode = 3;
+        data = bits;
+        bool valid = false;
+        step(req, training, flush, valid, packet, next);
+        sim_nextcycle();
+        return valid;
+    };
+    check(!fetch(4094, 0x0093) && reads == 1 && address == 4094 && next == 4094, "first half");
+    check(!fetch(4094, 0, false) && reads == 1 && next == 4094, "backpressure between halves");
+    check(fetch(4094, 0x1234) && address == 4096 && next == 4098 && !packet.pair &&
+          packet.first.raw == 0x12340093 && packet.first.pc == 4094, "resume split fetch");
+    check(!fetch(8190, 0x0093) && !fetch(64, 0, false, true) && next == 64, "cancel split");
+    check(fetch(64, 0x008000ef00000013ULL) && address == 64 && packet.pair &&
+          packet.second.pc == 68 && packet.second.prediction.next_pc == 76 &&
+          next == 76, "last-lane JAL prediction");
+    check(fetch(76, 0x8082) && next == 72 && packet.first.prediction.ras && !packet.pair,
+          "predicted return from compressed JR");
+    training.op = ooo_describe(packet.first);
+    training.prediction = packet.first.prediction;
+    training.actual = 72;
+    training.taken = true;
+    check(!fetch(72, 0, false) && stats().total.prediction_count == 1 &&
+          stats().total.misprediction_count == 0 && stats().ras_used == 1, "training during stall");
+    training = {};
+    check(!fetch(131070, 0x0093), "split at RAM limit");
+    auto before = reads;
+    check(fetch(131070, 0) && packet.first.fetch_fault == TRAP_I_ACCESS &&
+          packet.first.pc == 131070 && packet.first.high_half && before == reads,
+          "fault must suppress physical fetch");
+    std::printf("PASS OooFetch split, recovery, JAL/return, training and access fault\n");
+}

@@ -1,0 +1,63 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/common/FPUArithmetic.vul");
+PROJECT("../../src");
+
+REQUEST(arith_in, handshake=true, ARG(FpuArithRequest) request);
+REQUEST(arith_out, handshake=true, RESP(FpuArithResult) result);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL FPUArithmetic %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    auto calculate = [&](uint8_t kind, uint64_t a, uint64_t b, uint64_t c, bool negate = false) {
+        FpuArithRequest req{};
+        req.is_double = true;
+        req.arith_class = kind;
+        req.a = fpu_unpack(a, true);
+        req.b = fpu_unpack(b, true);
+        req.c = fpu_unpack(c, true);
+        req.negate_product = negate;
+        req.rm = FP_RM_RDN;
+        check(arith_in(req), "idle request not accepted");
+        sim_nextcycle();
+        FpuArithResult r{};
+        // A fused op includes 16 four-cycle partial products plus alignment and summation.
+        for (unsigned i = 0; i < 96; ++i) {
+            // Delay polling to exercise the response holding state.
+            bool ready = i >= 3 && arith_out(r);
+            check(!arith_in(req), "overwrote pending operation");
+            sim_nextcycle();
+            if (ready) return r;
+        }
+        check(false, "response timeout");
+        return r;
+    };
+    constexpr uint64_t one = 0x3ff0000000000000ULL, two = 0x4000000000000000ULL;
+    constexpr uint64_t three = 0x4008000000000000ULL, inf = 0x7ff0000000000000ULL;
+    auto exact = [&](FpuArithResult r, bool negative, uint64_t magnitude) {
+        check(!r.direct && !r.flags && r.sign == negative && r.scale <= 0 && r.scale >= -250,
+              "unrounded result class, sign or scale");
+        check(r.magnitude == (Int<256>(magnitude) << uint32_t(-r.scale)), "unrounded magnitude");
+    };
+    exact(calculate(0, one, two, 0), false, 3);
+    exact(calculate(1, one, two, 0), true, 1);
+    exact(calculate(1, one, one, 0), true, 0); // RDN cancellation gives negative zero
+    exact(calculate(2, two, three, 0), false, 6);
+    exact(calculate(3, two, three, one, true), true, 5);
+    auto nan = calculate(2, 0, inf, 0);
+    check(nan.direct && nan.value == 0x7ff8000000000000ULL && nan.flags == FP_FFLAG_NV,
+          "zero times infinity");
+    auto plus_inf = calculate(0, one, inf, 0);
+    check(plus_inf.direct && plus_inf.value == inf && !plus_inf.flags, "infinite sum");
+    std::printf("PASS FPUArithmetic exact sums, products, fused signs, special values and handshake\n");
+}

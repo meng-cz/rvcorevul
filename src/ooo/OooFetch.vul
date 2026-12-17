@@ -1,0 +1,74 @@
+#pragma once
+#include "../header.uh"
+#include "../common/PageWalker.vul"
+#include "OooDecode.vul"
+#include "BranchFrontend.vul"
+
+INTERFACE() {
+    PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(BTB_WAYS, 2);
+    PARAMETER(ENABLE_RAS, 1);
+    PARAMETER(ENABLE_TAGE, 1);
+    PARAMETER(IO_BASE, 268435456);
+    REQUEST(ipte, ARG(uint64_t) addr, RESP(uint64_t) data);
+    // At most eight bytes, stopping at the end of the physical 4 KiB page.
+    REQUEST(ifetch, ARG(uint64_t) addr, RESP(uint64_t) bytes);
+    SERVICE(step, ARG(CoreTranslate) request, ARG(OooTraining) training, ARG(bool) recover,
+            RESP(bool) valid, RESP(OooPacket) packet_out, RESP(uint64_t) next_pc);
+    QUERY(stats, OooPredictionStats);
+}
+
+REGISTER(split_fetch, uint32_t);
+CHILD_INSTANCE(PageWalker, iwalk, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(iwalk, pte, ipte);
+USE_CHILD_SERVICE(iwalk, translate, translate_instruction, ARG(CoreTranslate) req, RESP(CorePhysical) result);
+CHILD_INSTANCE(OooDecode, decoder);
+USE_CHILD_SERVICE(decoder, decode, decode_packet,
+    ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
+    ARG(uint8_t) fault, RESP(OooPacket) decoded);
+CHILD_INSTANCE(BranchFrontend, predictor, PARAM(BTB_WAYS)=BTB_WAYS,
+               PARAM(ENABLE_RAS)=ENABLE_RAS, PARAM(ENABLE_TAGE)=ENABLE_TAGE);
+USE_CHILD_SERVICE(predictor, step, predict_step, ARG(OooControl) fetch,
+    ARG(OooTraining) update, ARG(bool) recover, RESP(OooForecast) prediction);
+USE_CHILD_QUERY(predictor, stats, prediction_counters, OooPredictionStats);
+QUERY(stats, OooPredictionStats) { return prediction_counters(); }
+
+SERVICE(step, ARG(CoreTranslate) request, ARG(OooTraining) training, ARG(bool) recover,
+            RESP(bool) valid, RESP(OooPacket) packet_out, RESP(uint64_t) next_pc) {
+    // Never consume bytes from a second page without checking its own PTE.
+    // For a split instruction the faulting VA is PC+2, but xepc is the PC.
+    uint32_t half = recover ? 0 : split_fetch.get();
+    CoreTranslate instruction = request;
+    instruction.va = request.va + (half ? 2 : 0);
+    OooPacket packet{};
+    bool fetching = false;
+    CorePhysical code{};
+    translate_instruction(instruction, code);
+    if (code.ready) {
+        uint64_t bytes = 0;
+        if (!code.fault) ifetch(code.pa, bytes);
+        bool split = !half && (instruction.va & 4095) == 4094 && (bytes & 3) == 3;
+        if (split) half = bytes & 65535;
+        else {
+            fetching = true;
+            decode_packet(request.va, bytes, half, code.fault, packet);
+            half = 0;
+        }
+    }
+    split_fetch.setnext(half);
+
+    // The packet ends at the first control transfer. Advance speculation
+    // only when the fetch packet actually enters the queue.
+    OooInstruction last = packet.first;
+    if (packet.pair) last = packet.second;
+    OooControl fetch = ooo_describe(last);
+    OooForecast prediction{};
+    predict_step(fetch, training, recover, prediction);
+    if (fetching) {
+        if (packet.pair) packet.second.prediction = prediction;
+        else packet.first.prediction = prediction;
+    }
+    valid = fetching;
+    packet_out = packet;
+    next_pc = fetching ? prediction.next_pc : request.va;
+}

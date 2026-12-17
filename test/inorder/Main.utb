@@ -1,0 +1,60 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../CoreHarness.hpp"
+#include "../../src/header.uh"
+
+TOP("../../src/inorder/CorePipeline.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    Harness machine;
+    bool reading = false;
+    uint64_t read_addr = 0;
+}
+
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = machine.interrupts(); }
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = machine.pte(addr); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = machine.pte(addr); }
+SERVICE(iaccess, ARG(uint64_t) addr, RESP(bool) done, RESP(uint32_t) inst) {
+    if (addr & 3) std::abort();
+    inst = machine.fetch(addr);
+    done = true;
+}
+SERVICE(daccess, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
+        ARG(uint8_t) wmask, RESP(bool) done, RESP(uint64_t) rdata) {
+    // Map a blocking transaction to one outstanding read ID. A retry of
+    // an accepted read must not repeat a device side effect.
+    done = false;
+    rdata = 0;
+    if (reading) {
+        if (write || read_addr != addr) std::abort();
+        uint8_t id = 0;
+        done = machine.response(id, rdata);
+        reading = !done;
+    } else if (machine.access(addr, write, wdata, wmask, 0)) {
+        read_addr = addr;
+        reading = !write;
+        done = write;
+    }
+}
+QUERY(status, CoreStatus);
+QUERY(privilege, CoreCsrs);
+QUERY(squashed, uint64_t);
+QUERY(registers, CoreRegisterFile);
+QUERY(float_registers, CoreFloatRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+
+SIMULATION() {
+    if (machine.setup()) {
+        machine.coremark.run([&]() { sim_reset(); }, [&]() { machine.advance(); sim_nextcycle(); },
+                             [&]() { return status(); }, [&]() { return branch_stats(); });
+    } else {
+        sim_reset();
+        while (!machine.finished(status(), privilege())) {
+            machine.advance();
+            sim_nextcycle();
+        }
+        machine.dump(status(), registers(), float_registers());
+    }
+    machine.report_inorder(status(), squashed());
+}

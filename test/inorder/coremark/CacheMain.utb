@@ -1,0 +1,77 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+
+#include "../../CoreMarkHarness.hpp"
+#include "../../../src/header.uh"
+
+TOP("../../../src/inorder/cache/CachedCore.vul");
+PROJECT("../../../src");
+
+GLOBAL() {
+    CoreMarkHarness coremark;
+}
+
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+
+SERVICE(backing_read, ARG(uint64_t) addr, RESP(CacheLine) line) {
+    if ((addr & (CACHE_LINE_BYTES - 1U)) != 0U || addr >= CoreMarkHarness::MemoryBytes) {
+        std::fprintf(stderr, "CoreMark backing read outside the aligned image space: 0x%016llx\n",
+                     static_cast<unsigned long long>(addr));
+        std::exit(1);
+    }
+    CacheLine data = 0;
+    for (uint32_t word = 0; word < CACHE_LINE_BYTES / 8U; ++word) {
+        data = data | (CacheLine(coremark.read_word(addr + word * 8U)) << (word * 64U));
+    }
+    line = data;
+}
+
+SERVICE(backing_write, ARG(uint64_t) addr, ARG(CacheLine) line) {
+    if ((addr & (CACHE_LINE_BYTES - 1U)) != 0U || addr >= CoreMarkHarness::MemoryBytes) {
+        std::fprintf(stderr, "CoreMark backing write outside the aligned image space: 0x%016llx\n",
+                     static_cast<unsigned long long>(addr));
+        std::exit(1);
+    }
+    for (uint32_t word = 0; word < CACHE_LINE_BYTES / 8U; ++word) {
+        coremark.write_word(addr + word * 8U, (line >> (word * 64U)).to<uint64_t>(), 0xff);
+    }
+}
+
+SERVICE(mmio, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+        ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
+    if (addr != CoreMarkHarness::DoneAddress) std::exit(1);
+    coremark.complete(write, wdata, wmask);
+    rdata = 0;
+}
+
+QUERY(status, CoreStatus);
+QUERY(branch_stats, BranchPredictorStats);
+QUERY(cache_stats, CacheHierarchyStats);
+
+SIMULATION() {
+    coremark.load_image();
+    coremark.run([&]() { sim_reset(); }, [&]() { sim_nextcycle(); },
+                 [&]() { return status(); }, [&]() { return branch_stats(); });
+
+    CacheHierarchyStats stats = cache_stats();
+    auto print_cache = [](const char *level, const CacheStats &value) {
+        std::printf("CACHE_STATS level=%s hits=%llu misses=%llu refills=%llu writebacks=%llu "
+                    "rx_beats=%llu tx_beats=%llu\n", level,
+                    static_cast<unsigned long long>(value.hits),
+                    static_cast<unsigned long long>(value.misses),
+                    static_cast<unsigned long long>(value.refills),
+                    static_cast<unsigned long long>(value.writebacks),
+                    static_cast<unsigned long long>(value.rx_beats),
+                    static_cast<unsigned long long>(value.tx_beats));
+    };
+    print_cache("L1I", stats.l1i);
+    print_cache("L1D", stats.l1d);
+    print_cache("L2", stats.l2);
+    std::printf("CACHE_MEM reads=%llu writes=%llu read_beats=%llu write_beats=%llu\n",
+                static_cast<unsigned long long>(stats.mem.reads),
+                static_cast<unsigned long long>(stats.mem.writes),
+                static_cast<unsigned long long>(stats.mem.read_beats),
+                static_cast<unsigned long long>(stats.mem.write_beats));
+}

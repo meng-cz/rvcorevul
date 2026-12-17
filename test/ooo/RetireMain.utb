@@ -1,0 +1,97 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/OooRetire.vul");
+PROJECT("../../src");
+
+REQUEST(step, ARG(CoreStatus) current, ARG(CoreCsrs) csrs, ARG(uint64_t) pins, ARG(uint8_t) irq,
+        ARG(bool) drained, ARG(uint64_t) used, ARG(uint64_t) restart,
+        ARG(OooEntry) head, ARG(OooEntry) second, RESP(OooRetirement) result);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL OooRetire %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    CoreStatus state{};
+    state.cycle_count = 77;
+    state.instret_count = 10;
+    state.fflags = FP_FFLAG_NX;
+    CoreCsrs p{};
+    p.mode = 3;
+    p.status = 0x2000;
+    p.mtvec = 0x101;
+    auto retire = [&](OooEntry a, OooEntry b, bool drained = true, uint8_t irq = 0, uint64_t used = 2) {
+        OooRetirement r{};
+        step(state, p, 0, irq, drained, used, 0x42, a, b, r);
+        sim_nextcycle();
+        return r;
+    };
+    OooEntry a{}, b{};
+    a.done = b.done = true;
+    a.op.pc = 4;
+    b.op.pc = 8;
+    a.flags = FP_FFLAG_DZ;
+    b.flags = FP_FFLAG_NV;
+    auto r = retire(a, b);
+    check(r.retired == 2 && r.state.instret_count == 12 && r.state.cycle_count == 78 &&
+          r.state.fflags == 25 && (r.csrs.status & 0x6000) == 0x6000, "dual commit and FP flags");
+    b.fault = TRAP_L_PAGE;
+    b.address = 0x8000;
+    r = retire(a, b);
+    check(r.retired == 1 && !r.redirect && r.state.fflags == 9 && !r.state.error_pending,
+          "younger fault retired or leaked flags");
+    r = retire(b, a, false);
+    check(!r.retired && !r.redirect && !r.state.error_pending, "trap before memory drain");
+    r = retire(b, a);
+    check(!r.retired && r.redirect && r.state.error_pending && r.state.error_pc == 8 &&
+          r.state.next_fetch_pc == 0x100 && r.csrs.mcause == 13 && r.csrs.mtval == 0x8000,
+          "precise page fault");
+    r = retire(b, a, true, 11);
+    check(!r.retired && r.redirect && !r.state.error_pending &&
+          r.csrs.mcause == ((1ULL<<63)|11) && r.csrs.mepc == 8, "IRQ priority");
+    r = retire(b, a, true, 7, 0);
+    check(!r.retired && r.redirect && r.csrs.mepc == 0x42 && r.state.next_fetch_pc == 0x11c,
+          "empty ROB interrupt restart PC");
+
+    b = {};
+    b.done = true;
+    b.op.dec = core_decode(0x00000463);
+    b.op.pc = 8;
+    b.op.fallthrough = b.op.prediction.next_pc = 12;
+    b.taken = true;
+    b.actual = 16;
+    r = retire(a, b);
+    check(r.retired == 2 && r.redirect && r.training.op.valid && r.training.op.pc == 8 &&
+          r.training.taken && r.training.actual == 16 && r.state.next_fetch_pc == 16,
+          "second-lane branch misprediction");
+    b.op.prediction.next_pc = 16;
+    r = retire(b, a);
+    check(r.retired == 1 && !r.redirect && r.training.op.valid, "branch terminates commit group");
+    b.op.dec = core_decode(0x00103023);
+    check(retire(b, a).retired == 1, "store retirement boundary");
+    b.op.dec = {};
+    b.op.dec.is_fence = true;
+    b.op.dec.inst = 0x100f;
+    check(!retire(b, a, false).retired, "FENCE.I before drain");
+    r = retire(b, a);
+    check(r.retired == 1 && r.redirect && r.state.next_fetch_pc == 12, "FENCE.I target");
+    b = {};
+    b.issued = b.op.dec.is_system = true;
+    b.op.dec.inst = 0x34009173; // csrrw x2,mscratch,x1
+    b.a.value = 42;
+    p.mscratch = 7;
+    r = retire(b, a, false);
+    check(!r.system_done && !r.retired && r.csrs.mscratch == 7, "early CSR effect");
+    r = retire(b, a);
+    check(r.system_done && r.system_value == 7 && r.csrs.mscratch == 42 && r.retired == 1,
+          "serialized CSR writeback");
+    std::printf("PASS OooRetire commit boundaries, flags, IRQ priority, redirect and CSR effects\n");
+}

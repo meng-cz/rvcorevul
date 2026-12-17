@@ -1,0 +1,116 @@
+#include <cstdio>
+#include <cstdlib>
+
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../../src/header.uh"
+
+TOP("../../../src/inorder/cache/CachedCore.vul");
+PROJECT("../../../src");
+
+PARAMETER(L1I_SETS, 1);
+PARAMETER(L1D_SETS, 1);
+PARAMETER(L2_SETS, 1);
+PARAMETER(MEM_ACCESS_CYCLES, 4);
+
+GLOBAL() {
+    bool completed = false;
+    bool boot = false;
+    // Build a dirty Sv39 root at 0x1000, then MRET to the last halfword
+    // of line 0. Both page-table ports must hit in L1D.
+    const uint32_t program[32] = {
+        0x000012b7, 0x0cf00313, 0x0062b023, // sd 0xcf at 0x1000 (1 GiB RWX leaf)
+        0xfff0031b, 0x03f31313, 0x00130313, // li t1, (8 << 60) | 1
+        0x18031073, 0x12000073,             // csrw satp,t1; sfence.vma
+        0x00001337, 0x8003031b, 0x30031073, // mstatus.MPP = S
+        0x03e00313, 0x34131073, 0x30200073, // mepc = 62; mret
+        0, 0x05130000, 0x05050010,          // li a0,1 across lines; c.addi a0,1
+        0x0002b583,                         // ld a1,0(t0)
+        0x00900337, 0x6133031b, 0x04602c23, // patch li a2,9 at 0x58
+        0x0000100f, 0x00100613, 0x00100073  // fence.i; li a2,1; ebreak
+    };
+    unsigned backing_reads = 0;
+}
+
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::abort(); }
+
+SERVICE(backing_read, ARG(uint64_t) addr, RESP(CacheLine) line) {
+    CacheLine data = 0;
+    if (boot) {
+        if (addr < 128) {
+            for (unsigned i = 0; i < 16; ++i)
+                data = data | (CacheLine(program[addr / 4 + i]) << (32 * i));
+        } else if (addr != 0x1000) std::abort();
+    } else if (addr == 0) {
+        data.at<31, 0>() = Int<32>(0x0400006fU);    // jal x0, 64
+        data.at<63, 32>() = Int<32>(0xffffffffU);   // wrong-path instruction
+    } else if (addr == 64) {
+        data.at<31, 0>() = Int<32>(0x00700093U);    // addi x1, x0, 7
+        data.at<63, 32>() = Int<32>(0x10000137U);   // lui x2, 0x10000
+        data.at<95, 64>() = Int<32>(0x00113023U);   // sd x1, 0(x2)
+        data.at<127, 96>() = Int<32>(0x0000006fU);  // jal x0, 0
+    } else {
+        std::fprintf(stderr, "Unexpected backing read at 0x%llx\n",
+                     static_cast<unsigned long long>(addr));
+        std::exit(1);
+    }
+    ++backing_reads;
+    line = data;
+}
+
+SERVICE(backing_write, ARG(uint64_t) addr, ARG(CacheLine) line) {
+    std::fprintf(stderr, "Unexpected backing write at 0x%llx\n",
+                 static_cast<unsigned long long>(addr));
+    std::exit(1);
+}
+
+SERVICE(mmio, ready=true, ARG(uint64_t) addr, ARG(bool) write,
+        ARG(uint64_t) wdata, ARG(uint8_t) wmask, RESP(uint64_t) rdata) {
+    if (!write || addr != 0x10000000 || wdata != 7U || wmask != 0xffU) std::exit(1);
+    completed = true;
+    rdata = 0;
+}
+
+QUERY(status, CoreStatus);
+QUERY(privilege, CoreCsrs);
+QUERY(registers, CoreRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+QUERY(cache_stats, CacheHierarchyStats);
+
+SIMULATION() {
+    sim_reset();
+    for (unsigned cycle = 0; cycle < 256U && !completed; ++cycle) {
+        sim_nextcycle();
+        CoreStatus core = status();
+        if (core.error_pending) {
+            std::fprintf(stderr, "Cached core retired an error at PC 0x%llx\n",
+                         static_cast<unsigned long long>(core.error_pc));
+            std::exit(1);
+        }
+    }
+    if (!completed || backing_reads != 2U || registers()[1] != 7U ||
+        branch_stats().misprediction_count == 0U || cache_stats().l1d.misses != 0U) {
+        std::fprintf(stderr, "Cached core failed to redirect and complete through MMIO\n");
+        std::exit(1);
+    }
+    std::puts("Cached core passed pending IF redirect and MMIO completion test");
+
+    boot = true;
+    sim_reset();
+    for (unsigned i = 0; i < 1500 && !status().error_pending; ++i) sim_nextcycle();
+    auto s = status();
+    auto x = registers();
+    auto p = privilege();
+    if (!s.error_pending || s.error_code != TRAP_BREAKPOINT || p.mepc != 0x5c ||
+        p.mcause != 3 || (p.status & 0x1800) != 0x800 || s.instret_count != 22 ||
+        x[10] != 2 || x[11] != 0xcf || x[12] != 9) {
+        std::fprintf(stderr, "Cached boot failed pc=%llx cause=%llu count=%llu a0..2=%llu,%llu,%llu\n",
+                     (unsigned long long)p.mepc, (unsigned long long)p.mcause,
+                     (unsigned long long)s.instret_count, (unsigned long long)x[10],
+                     (unsigned long long)x[11], (unsigned long long)x[12]);
+        std::exit(1);
+    }
+    std::puts("PASS CachedCore dirty PTE, Sv39 MRET, mixed lengths, line crossing and FENCE.I");
+}

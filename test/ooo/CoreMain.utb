@@ -1,0 +1,95 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/CoreOOO.vul");
+PROJECT("../../src");
+
+PARAMETER(RESET_PC, 128);
+GLOBAL() {
+    unsigned loads = 0;
+    uint8_t load_id = 0;
+    bool reply = false;
+    bool stall_program = false;
+}
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::exit(2); }
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::exit(3); }
+SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
+SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+        ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted) {
+    if (write || addr || mask != 255 || loads++) {
+        std::fprintf(stderr, "FAIL unexpected memory request\n");
+        std::exit(4);
+    }
+    accepted = true;
+    load_id = id;
+}
+SERVICE(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data) {
+    valid = reply;
+    id = load_id;
+    data = 41;
+}
+
+SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint64_t) bytes) {
+    auto inst = [&](uint64_t pc) -> uint64_t {
+        if (stall_program) {
+            if (pc == 128) return 0x00003083; // ld x1,0(x0)
+            if (pc < 256) return 0x00110113;  // addi x2,x2,1
+        } else {
+            if (pc == 128) return 0x00100093; // addi x1,x0,1
+            if (pc == 132) return 0x00108863; // beq x1,x1,+16
+            if (pc == 136) return 0x00103023; // wrong-path sd x1,0(x0)
+            if (pc == 140) return 0x06300113; // wrong-path addi x2,x0,99
+            if (pc == 148) return 0x02908193; // addi x3,x1,41
+        }
+        return 0x00100073;
+    };
+    bytes = inst(addr) | (inst(addr + 4) << 32);
+}
+
+QUERY(status, CoreStatus);
+QUERY(registers, CoreRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+QUERY(squashed, uint64_t);
+QUERY(privilege, CoreCsrs);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL CoreOOO %s\n", what);
+            std::exit(1);
+        }
+    };
+    sim_reset();
+    auto finish = [&](uint64_t pc, uint64_t count) {
+        for (unsigned i = 0; i < 80 && !status().error_pending; ++i) sim_nextcycle();
+        auto s = status();
+        check(s.error_pending && s.error_code == TRAP_BREAKPOINT && s.error_pc == pc,
+              "missing or imprecise breakpoint");
+        check(privilege().mepc == pc && privilege().mcause == 3 && s.instret_count == count,
+              "trap state and retirement count");
+    };
+    check(status().next_fetch_pc == 128 && privilege().mode == 3, "reset vector");
+    finish(152, 3);
+    check(registers()[1] == 1 && !registers()[2] && registers()[3] == 42, "redirect lost state");
+    check(branch_stats().misprediction_count == 1 && squashed() && !loads, "wrong path");
+
+    // Hold the oldest load until both the ROB and fetch queue fill.
+    stall_program = true;
+    sim_reset();
+    check(!status().cycle_count && !branch_stats().prediction_count && !registers()[1], "reset");
+    for (unsigned i = 0; i < 24; ++i) sim_nextcycle();
+    uint64_t cursor = status().next_fetch_pc;
+    for (unsigned i = 0; i < 4; ++i) sim_nextcycle();
+    check(loads == 1 && status().next_fetch_pc == cursor && cursor < 256 &&
+          !status().instret_count && !registers()[2], "queue backpressure");
+    reply = true;
+    sim_nextcycle();
+    reply = false;
+    finish(256, 32);
+    check(registers()[1] == 41 && registers()[2] == 31 && loads == 1, "packet loss or replay");
+    std::printf("PASS CoreOOO reset, redirect, queue backpressure and restart\n");
+}

@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <defhelper.hpp>
 
-CONFIG(CORE_MUL_LATENCY, 52);
-CONFIG(CORE_DIV_LATENCY, 68);
+CONFIG(CORE_MUL_LATENCY, 4);
+CONFIG(CORE_DIV_LATENCY, 13);
 
 CONFIG(FP_RM_RNE, 0);
 CONFIG(FP_RM_RTZ, 1);
@@ -123,7 +123,502 @@ ENUM(CachePhase) {
     MemCommit
 };
 
+CONFIG(CORE_ALU_ADD, 0);
+CONFIG(CORE_ALU_SUB, 1);
+CONFIG(CORE_ALU_SLL, 2);
+CONFIG(CORE_ALU_SLT, 3);
+CONFIG(CORE_ALU_SLTU, 4);
+CONFIG(CORE_ALU_XOR, 5);
+CONFIG(CORE_ALU_SRL, 6);
+CONFIG(CORE_ALU_SRA, 7);
+CONFIG(CORE_ALU_OR, 8);
+CONFIG(CORE_ALU_AND, 9);
+
+CONFIG(CORE_BR_NONE, 0);
+CONFIG(CORE_BR_EQ, 1);
+CONFIG(CORE_BR_NE, 2);
+CONFIG(CORE_BR_LT, 3);
+CONFIG(CORE_BR_GE, 4);
+CONFIG(CORE_BR_LTU, 5);
+CONFIG(CORE_BR_GEU, 6);
+
+CONFIG(CORE_MDU_NONE, 0);
+CONFIG(CORE_MDU_MUL, 1);
+CONFIG(CORE_MDU_MULH, 2);
+CONFIG(CORE_MDU_MULHSU, 3);
+CONFIG(CORE_MDU_MULHU, 4);
+CONFIG(CORE_MDU_DIV, 5);
+CONFIG(CORE_MDU_DIVU, 6);
+CONFIG(CORE_MDU_REM, 7);
+CONFIG(CORE_MDU_REMU, 8);
+
+CONFIG(CORE_ERR_NONE, 0);
+CONFIG(CORE_ERR_ILLEGAL_INSTRUCTION, 1);
+CONFIG(CORE_ERR_INSTRUCTION_MISALIGNED, 2);
+CONFIG(CORE_ERR_LOAD_MISALIGNED, 3);
+CONFIG(CORE_ERR_STORE_MISALIGNED, 4);
+
+CONFIG(CORE_BTB_ENTRIES, 64);
+
+STRUCT(BranchPrediction) {
+    uint64_t next_pc;
+    bool hit;
+    bool taken;
+};
+
+STRUCT(BranchUpdate) {
+    uint64_t pc;
+    uint64_t target;
+    uint64_t actual_next_pc;
+    uint64_t predicted_next_pc;
+    bool predicted_hit;
+    bool conditional;
+    bool taken;
+};
+
+STRUCT(BranchPredictorStats) {
+    uint64_t prediction_count;
+    uint64_t misprediction_count;
+    uint64_t btb_hit_count;
+};
+
+// Frontend metadata travels with the predicted instruction through the ROB.
+STRUCT(OooControl) {
+    bool valid;
+    bool conditional;
+    bool indirect;
+    bool push;
+    bool pop;
+    uint64_t pc;
+    uint64_t sequential;
+    uint64_t offset;
+};
+STRUCT(OooForecast) {
+    uint64_t next_pc;
+    bool hit;
+    bool ras;
+    bool taken;
+    bool primary;
+    bool alternate;
+    bool weak;
+    bool used_alt;
+    uint8_t provider;
+};
+STRUCT(OooTraining) {
+    OooControl op;
+    OooForecast prediction;
+    uint64_t actual;
+    bool taken;
+};
+STRUCT(OooPredictionStats) {
+    BranchPredictorStats total;
+    uint64_t conditional;
+    uint64_t direction_misses;
+    uint64_t indirect;
+    uint64_t indirect_misses;
+    uint64_t returns;
+    uint64_t ras_used;
+    uint64_t ras_misses;
+    uint64_t tagged_hits;
+    uint64_t longest;
+    uint64_t alternate;
+    uint64_t allocations;
+    uint64_t recoveries;
+};
+
+STRUCT(CoreDecodedInst) {
+    bool legal;
+    bool writes_rd;
+    bool writes_frd;
+    bool use_rs1;
+    bool use_rs2;
+    bool use_frs1;
+    bool use_frs2;
+    bool use_frs3;
+    bool use_imm;
+    bool word_op;
+    bool is_lui;
+    bool is_auipc;
+    bool is_jal;
+    bool is_jalr;
+    bool is_branch;
+    bool is_load;
+    bool is_store;
+    bool is_fence;
+    bool is_muldiv;
+    bool is_fpu;
+    bool is_float_mem;
+    bool is_system;
+    uint8_t rd;
+    uint8_t rs1;
+    uint8_t rs2;
+    uint8_t frs3;
+    uint8_t alu_op;
+    uint8_t branch_op;
+    uint8_t mem_width;
+    bool mem_unsigned;
+    uint8_t muldiv_op;
+    uint32_t inst;
+    uint64_t imm;
+};
+
+STRUCT(CoreIfIdStage) {
+    bool valid;
+    uint64_t pc;
+    uint64_t predicted_next_pc;
+    bool prediction_hit;
+    uint8_t fetch_fault;
+    bool high_half;
+    uint32_t inst;
+};
+
+STRUCT(CoreIdExStage) {
+    bool valid;
+    uint64_t pc;
+    uint64_t predicted_next_pc;
+    bool prediction_hit;
+    uint8_t fetch_fault;
+    bool high_half;
+    uint64_t rs1_value;
+    uint64_t rs2_value;
+    uint64_t frs1_value;
+    uint64_t frs2_value;
+    uint64_t frs3_value;
+    uint32_t raw;
+    CoreDecodedInst dec;
+};
+
+STRUCT(CoreExMemStage) {
+    bool valid;
+    uint64_t pc;
+    uint32_t inst;
+    bool writes_rd;
+    bool writes_frd;
+    uint8_t rd;
+    uint64_t result;
+    bool is_load;
+    bool is_store;
+    bool is_float_mem;
+    uint8_t mem_width;
+    bool mem_unsigned;
+    uint64_t mem_addr;
+    uint64_t store_data;
+    uint8_t fflags;
+    bool system;
+    bool fence_i;
+    bool atomic;
+    uint64_t source;
+    bool error;
+    uint8_t error_code;
+    uint64_t error_value;
+};
+
+STRUCT(CoreMemWbStage) {
+    bool valid;
+    uint64_t pc;
+    uint32_t inst;
+    bool writes_rd;
+    bool writes_frd;
+    uint8_t rd;
+    uint64_t wb_data;
+};
+
+STRUCT(CoreTrap) {
+    uint8_t code;
+    uint64_t pc;
+    uint32_t inst;
+    uint64_t value;
+};
+
+STRUCT(CoreMemoryState) {
+    bool pending;
+    uint64_t pa;
+    bool rmw;
+    uint64_t original;
+    uint64_t updated;
+    bool reserved;
+    uint64_t address;
+    uint8_t width;
+};
+
+STRUCT(CoreStatus) {
+    uint64_t cycle_count;
+    uint64_t instret_count;
+    uint64_t next_fetch_pc;
+    bool if_id_valid;
+    bool id_ex_valid;
+    bool ex_mem_valid;
+    bool mem_wb_valid;
+    bool muldiv_busy;
+    uint32_t muldiv_remaining;
+    bool fpu_busy;
+    uint8_t fflags;
+    uint8_t frm;
+    bool error_pending;
+    uint8_t error_code;
+    uint64_t error_pc;
+    uint32_t error_inst;
+    uint64_t error_value;
+};
+
+ALIAS(CoreRegisterFile, uint64_t, dims=[32]);
+ALIAS(CoreFloatRegisterFile, uint64_t, dims=[32]);
+
+// Internal trap codes retain the simulator's original stop reasons. Privilege
+// translates them to the architectural mcause/scause encodings.
+CONFIG(TRAP_BREAKPOINT, 5);
+CONFIG(TRAP_ECALL, 6);
+CONFIG(TRAP_I_ACCESS, 7);
+CONFIG(TRAP_L_ACCESS, 8);
+CONFIG(TRAP_S_ACCESS, 9);
+CONFIG(TRAP_I_PAGE, 12);
+CONFIG(TRAP_L_PAGE, 13);
+CONFIG(TRAP_S_PAGE, 15);
+
+STRUCT(CoreCsrs) {
+    uint8_t mode;
+    uint64_t status;
+    uint64_t satp;
+    uint64_t medeleg;
+    uint64_t mideleg;
+    uint64_t mie;
+    uint64_t mip;
+    uint64_t mtvec;
+    uint64_t stvec;
+    uint64_t mscratch;
+    uint64_t sscratch;
+    uint64_t mepc;
+    uint64_t sepc;
+    uint64_t mcause;
+    uint64_t scause;
+    uint64_t mtval;
+    uint64_t stval;
+    uint8_t mcounteren;
+    uint8_t scounteren;
+    bool mfiom;
+    bool sfiom;
+};
+STRUCT(CoreSystemIn) {
+    bool system;
+    uint8_t irq;
+    uint8_t fault;
+    uint32_t inst;
+    uint32_t raw;
+    uint64_t pc;
+    uint64_t value;
+    uint64_t source;
+    uint64_t pins;
+    uint64_t cycles;
+    uint64_t retired;
+    uint64_t time;
+    uint8_t fcsr;
+};
+STRUCT(CoreSystemOut) {
+    CoreCsrs state;
+    bool redirect;
+    uint64_t target;
+    uint8_t fault;
+    uint64_t tval;
+    uint64_t result;
+    uint64_t cycles;
+    uint64_t retired;
+    uint8_t fcsr;
+};
+STRUCT(CoreTranslate) {
+    bool valid;
+    uint64_t va;
+    uint64_t satp;
+    uint8_t mode;
+    bool sum;
+    bool mxr;
+    bool fetch;
+    bool store;
+};
+STRUCT(CorePhysical) {
+    bool ready;
+    uint8_t fault;
+    uint64_t pa;
+};
+
+// Scalar memory operations share the ROB's physical slots and ticket space.
+CONFIG(OOO_ROB_SIZE, 16);
+STRUCT(OooMemoryOp) {
+    uint64_t address;
+    uint64_t data;
+    uint8_t width;
+    uint8_t kind;
+    bool load;
+    bool store;
+    bool atomic;
+    bool barrier;
+    bool address_ready;
+    bool translate;
+    bool data_ready;
+    bool sent;
+    bool zero_extend;
+    bool fp;
+};
+ALIAS(OooMemoryOps, OooMemoryOp, dims=[OOO_ROB_SIZE]);
+STRUCT(OooMemoryWindow) {
+    OooMemoryOps ops;
+    uint64_t head;
+    uint64_t tail;
+};
+STRUCT(OooMemoryEvents) {
+    bool drained;
+    bool stored;
+    bool started;
+    uint64_t start_ticket;
+    bool completed;
+    uint64_t ticket;
+    uint64_t value;
+};
+STRUCT(OooLsuStats) {
+    uint64_t speculative;
+    uint64_t forwarded;
+    uint64_t merged;
+    uint64_t blocked;
+    uint64_t stale;
+    uint64_t buffered;
+    uint64_t full;
+};
+
+// Interfaces between fetch, the reorder buffer and the two execution lanes.
+STRUCT(OooInstruction) {
+    uint64_t pc;
+    uint32_t raw;
+    uint8_t fetch_fault;
+    bool high_half;
+    uint64_t fallthrough;
+    OooForecast prediction;
+    CoreDecodedInst dec;
+};
+
+STRUCT(OooPacket) {
+    OooInstruction first;
+    OooInstruction second;
+    bool pair;
+};
+
+// Local dependencies use a one-based slot tag (zero means ready).
+// Only long-latency units need the complete ticket to reject stale results.
+STRUCT(OooSource) {
+    uint8_t tag;
+    uint64_t value;
+};
+
+STRUCT(OooEntry) {
+    OooInstruction op;
+    OooSource a;
+    OooSource b;
+    OooSource c;
+    uint8_t dst;
+    bool issued;
+    bool done;
+    uint64_t result;
+    uint64_t actual;
+    bool taken;
+    uint8_t flags;
+    uint8_t fault;
+    uint64_t address;
+    bool sent;
+    bool translate;
+};
+
+// Destination zero suppresses the write. Floating f0 has name 32.
+STRUCT(OooRegWrite) {
+    uint8_t dst;
+    uint8_t tag;
+    uint64_t value;
+};
+
+// Issue arbitration sees only readiness and resource requirements.
+STRUCT(OooCandidate) {
+    bool issued;
+    bool waiting;
+    bool barrier;
+    bool floating;
+    bool product;
+    bool quotient;
+};
+ALIAS(OooCandidates, OooCandidate, dims=[OOO_ROB_SIZE]);
+STRUCT(OooSelection) {
+    uint64_t older;
+    uint64_t younger;
+    uint8_t issued;
+    uint8_t bypasses;
+    bool fp_used;
+};
+
+STRUCT(OooLaneResult) {
+    bool done;
+    uint64_t result;
+    uint64_t actual;
+    bool taken;
+    uint8_t fault;
+    uint64_t address;
+    bool translate;
+};
+
+STRUCT(CoreMathOp) {
+    uint64_t ticket;
+    uint64_t lhs;
+    uint64_t rhs;
+    uint8_t kind;
+    bool word;
+};
+
+STRUCT(CoreCompletion) {
+    uint64_t ticket;
+    uint64_t value;
+};
+
+STRUCT(OooWritebacks) {
+    bool mul_ready;
+    bool div_ready;
+    bool fp_busy;
+    bool fp_ready;
+    CoreCompletion product;
+    CoreCompletion quotient;
+    CoreCompletion floating;
+    uint8_t flags;
+};
+
+// Retirement decides which prefix commits. Only the ROB updates register
+// mappings and releases slots, after all consumers have captured results.
+STRUCT(OooRetirement) {
+    CoreStatus state;
+    CoreCsrs csrs;
+    OooTraining training;
+    uint8_t retired;
+    bool redirect;
+    bool system_done;
+    uint64_t system_value;
+};
+
 HELPER() {
+inline bool core_atomic_op(const CoreDecodedInst &d) { return (d.inst & 127U) == 0x2fU; }
+inline bool ooo_control(const CoreDecodedInst &d) { return d.is_branch || d.is_jal || d.is_jalr; }
+
+inline OooControl ooo_describe(const OooInstruction &op) {
+    const auto d = op.dec;
+    OooControl info{};
+    info.valid = ooo_control(d);
+    info.pc = op.pc;
+    info.sequential = op.fallthrough;
+    info.offset = d.imm;
+    info.conditional = d.is_branch;
+    info.indirect = d.is_jalr;
+    // RV64 link-register hints include x5 and coroutine switches.
+    info.push = (d.is_jal || d.is_jalr) && (d.rd == 1 || d.rd == 5);
+    info.pop = d.is_jalr && (d.rs1 == 1 || d.rs1 == 5) && d.rd != d.rs1;
+    return info;
+}
+
+inline uint32_t ooo_slot(uint64_t ticket) {
+    return uint32_t(ticket & (OOO_ROB_SIZE - 1));
+}
+
 static inline bool cache_phase_is(CachePhase phase, CachePhase expected) {
     return static_cast<uint32_t>(phase) == static_cast<uint32_t>(expected);
 }
@@ -314,6 +809,16 @@ inline Int<256> fpu_shift_right_jam_256(const Int<256> &value, uint32_t amount) 
     return shifted;
 }
 
+// Tininess after rounding uses the destination precision with unbounded
+// exponent range. At the normal/subnormal boundary this retains one more
+// bit than the encoded subnormal. Only a carry at that precision escapes UF.
+inline bool fpu_tiny_after_rounding(bool normal, bool below_min, uint8_t rm,
+                                    bool guard, bool next_bit, bool sticky) {
+    bool nearest = rm == FP_RM_RNE || rm == FP_RM_RMM;
+    bool carry = guard && (nearest ? next_bit : sticky);
+    return !normal || (below_min && !carry);
+}
+
 inline FpuResult fpu_round_pack(bool sign, Int<256> magnitude, int32_t scale,
                                 bool is_double, uint8_t rm) {
     if (!fpu_any_256(magnitude)) return fpu_make_result(fpu_zero(sign, is_double), 0);
@@ -363,7 +868,8 @@ inline FpuResult fpu_round_pack(bool sign, Int<256> magnitude, int32_t scale,
         return fpu_make_result(result, static_cast<uint8_t>(FP_FFLAG_OF | FP_FFLAG_NX));
     }
     bool normal = static_cast<bool>(rounded.pick(fraction_bits));
-    bool tiny_after_rounding = !normal;
+    bool next_bit = shift >= 2 && shift <= 256 && static_cast<bool>(magnitude.pick(shift - 2U));
+    bool tiny_after_rounding = fpu_tiny_after_rounding(normal, exponent < emin, rm, guard, next_bit, sticky);
     uint8_t flags = inexact ? static_cast<uint8_t>(FP_FFLAG_NX) : 0U;
     if (tiny_after_rounding && inexact) flags = static_cast<uint8_t>(flags | FP_FFLAG_UF);
     if (is_double) {
@@ -435,6 +941,8 @@ inline FpuResult fpu_fma_unpacked(FpuUnpacked a, FpuUnpacked b, FpuUnpacked c,
     Int<128> product = a.significand * b.significand;
     int32_t product_scale = a.exponent + b.exponent - 2 * (precision - 1);
     int32_t c_scale = c.exponent - (precision - 1);
+    if (a.zero || b.zero) product_scale = c_scale;
+    if (c.zero) c_scale = product_scale;
     int32_t common_base = (product_scale >= c_scale) ? product_scale : c_scale;
     Int<256> product_mag = fpu_shift_right_jam_256(Int<256>(product) << 128U,
         static_cast<uint32_t>(common_base - product_scale));
@@ -514,7 +1022,7 @@ inline FpuResult fpu_float_to_int(FpuUnpacked a, uint8_t int_type, uint8_t rm, b
     if (!invalid && !a.zero) {
         int32_t precision = is_double ? 53 : 24;
         int32_t scale = a.exponent - (precision - 1);
-        if (scale >= 256) invalid = true;
+        if (a.exponent >= static_cast<int32_t>(width)) invalid = true;
         else magnitude = fpu_round_integer_magnitude(Int<256>(a.significand), scale, a.sign, rm, inexact);
     }
     Int<256> signed_limit = Int<256>(1) << (width - 1U);
@@ -551,191 +1059,464 @@ inline FpuResult fpu_int_to_float(uint64_t bits, uint8_t int_type, bool is_doubl
     uint64_t magnitude = sign ? ((0ULL - value) & mask) : value;
     return fpu_round_pack(sign, Int<256>(magnitude), 0, is_double, rm);
 }
+
+// Shared architectural semantics. Pipeline timing and hazards belong to each core.
+inline uint64_t core_sign_extend(uint64_t value, uint32_t bits) {
+    uint64_t mask = (1ULL << bits) - 1ULL;
+    uint64_t sign = 1ULL << (bits - 1U);
+    value &= mask;
+    return ((value & sign) != 0ULL) ? (value | ~mask) : value;
 }
 
-CONFIG(CORE_ALU_ADD, 0);
-CONFIG(CORE_ALU_SUB, 1);
-CONFIG(CORE_ALU_SLL, 2);
-CONFIG(CORE_ALU_SLT, 3);
-CONFIG(CORE_ALU_SLTU, 4);
-CONFIG(CORE_ALU_XOR, 5);
-CONFIG(CORE_ALU_SRL, 6);
-CONFIG(CORE_ALU_SRA, 7);
-CONFIG(CORE_ALU_OR, 8);
-CONFIG(CORE_ALU_AND, 9);
+inline uint64_t core_sign_extend_32(uint64_t value) {
+    return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value & 0xffffffffULL)));
+}
 
-CONFIG(CORE_BR_NONE, 0);
-CONFIG(CORE_BR_EQ, 1);
-CONFIG(CORE_BR_NE, 2);
-CONFIG(CORE_BR_LT, 3);
-CONFIG(CORE_BR_GE, 4);
-CONFIG(CORE_BR_LTU, 5);
-CONFIG(CORE_BR_GEU, 6);
+inline CoreDecodedInst core_decoded_default(uint32_t inst) {
+    CoreDecodedInst d{};
+    d.legal = true;
+    d.rd = static_cast<uint8_t>((inst >> 7) & 0x1fU);
+    d.rs1 = static_cast<uint8_t>((inst >> 15) & 0x1fU);
+    d.rs2 = static_cast<uint8_t>((inst >> 20) & 0x1fU);
+    d.frs3 = static_cast<uint8_t>((inst >> 27) & 0x1fU);
+    d.mem_width = 8U;
+    d.inst = inst;
+    return d;
+}
 
-CONFIG(CORE_MDU_NONE, 0);
-CONFIG(CORE_MDU_MUL, 1);
-CONFIG(CORE_MDU_MULH, 2);
-CONFIG(CORE_MDU_MULHSU, 3);
-CONFIG(CORE_MDU_MULHU, 4);
-CONFIG(CORE_MDU_DIV, 5);
-CONFIG(CORE_MDU_DIVU, 6);
-CONFIG(CORE_MDU_REM, 7);
-CONFIG(CORE_MDU_REMU, 8);
+inline bool core_valid_fp_rm(Int<3> rm) {
+    return rm <= 4U || rm == 7U;
+}
 
-CONFIG(CORE_ERR_NONE, 0);
-CONFIG(CORE_ERR_ILLEGAL_INSTRUCTION, 1);
-CONFIG(CORE_ERR_INSTRUCTION_MISALIGNED, 2);
-CONFIG(CORE_ERR_LOAD_MISALIGNED, 3);
-CONFIG(CORE_ERR_STORE_MISALIGNED, 4);
+inline CoreDecodedInst core_decode(uint32_t inst) {
+    CoreDecodedInst d = core_decoded_default(inst);
+    Int<7> opcode = inst & 0x7fU;
+    Int<3> funct3 = (inst >> 12) & 0x7U;
+    Int<7> funct7 = (inst >> 25) & 0x7fU;
+    Int<6> funct6 = (inst >> 26) & 0x3fU;
 
-CONFIG(CORE_BTB_ENTRIES, 64);
+    if (opcode == 0x37U) {
+        d.is_lui = true;
+        d.writes_rd = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst & 0xfffff000U), 32);
+    } else if (opcode == 0x17U) {
+        d.is_auipc = true;
+        d.writes_rd = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst & 0xfffff000U), 32);
+    } else if (opcode == 0x6fU) {
+        uint64_t imm = (((static_cast<uint64_t>(inst) >> 31) & 1ULL) << 20) |
+                       (((static_cast<uint64_t>(inst) >> 12) & 0xffULL) << 12) |
+                       (((static_cast<uint64_t>(inst) >> 20) & 1ULL) << 11) |
+                       (((static_cast<uint64_t>(inst) >> 21) & 0x3ffULL) << 1);
+        d.is_jal = true;
+        d.writes_rd = true;
+        d.imm = core_sign_extend(imm, 21);
+    } else if (opcode == 0x67U && funct3 == 0U) {
+        d.is_jalr = true;
+        d.writes_rd = true;
+        d.use_rs1 = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst >> 20), 12);
+    } else if (opcode == 0x63U) {
+        uint64_t imm = (((static_cast<uint64_t>(inst) >> 31) & 1ULL) << 12) |
+                       (((static_cast<uint64_t>(inst) >> 7) & 1ULL) << 11) |
+                       (((static_cast<uint64_t>(inst) >> 25) & 0x3fULL) << 5) |
+                       (((static_cast<uint64_t>(inst) >> 8) & 0xfULL) << 1);
+        d.is_branch = true;
+        d.use_rs1 = true;
+        d.use_rs2 = true;
+        d.imm = core_sign_extend(imm, 13);
+        if (funct3 == 0U) d.branch_op = static_cast<uint8_t>(CORE_BR_EQ);
+        else if (funct3 == 1U) d.branch_op = static_cast<uint8_t>(CORE_BR_NE);
+        else if (funct3 == 4U) d.branch_op = static_cast<uint8_t>(CORE_BR_LT);
+        else if (funct3 == 5U) d.branch_op = static_cast<uint8_t>(CORE_BR_GE);
+        else if (funct3 == 6U) d.branch_op = static_cast<uint8_t>(CORE_BR_LTU);
+        else if (funct3 == 7U) d.branch_op = static_cast<uint8_t>(CORE_BR_GEU);
+        else d.legal = false;
+    } else if (opcode == 0x07U) {
+        d.is_load = true;
+        d.is_float_mem = true;
+        d.writes_frd = true;
+        d.use_rs1 = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst >> 20), 12);
+        if (funct3 == 2U) d.mem_width = 4U;
+        else if (funct3 == 3U) d.mem_width = 8U;
+        else d.legal = false;
+    } else if (opcode == 0x27U) {
+        uint64_t imm = ((static_cast<uint64_t>(inst >> 25) & 0x7fULL) << 5) |
+                       (static_cast<uint64_t>(inst >> 7) & 0x1fULL);
+        d.is_store = true;
+        d.is_float_mem = true;
+        d.use_rs1 = true;
+        d.use_frs2 = true;
+        d.imm = core_sign_extend(imm, 12);
+        if (funct3 == 2U) d.mem_width = 4U;
+        else if (funct3 == 3U) d.mem_width = 8U;
+        else d.legal = false;
+    } else if (opcode == 0x43U || opcode == 0x47U ||
+               opcode == 0x4bU || opcode == 0x4fU) {
+        Int<2> fmt = (inst >> 25) & 3U;
+        d.is_fpu = true;
+        d.writes_frd = true;
+        d.use_frs1 = true;
+        d.use_frs2 = true;
+        d.use_frs3 = true;
+        if ((fmt != 0U && fmt != 1U) || !core_valid_fp_rm(funct3)) d.legal = false;
+    } else if (opcode == 0x53U) {
+        Int<5> operation = funct7 >> 2;
+        Int<2> fmt = funct7 & 3U;
+        bool fp_format = fmt == 0U || fmt == 1U;
+        Int<5> rs2_field = (inst >> 20) & 0x1fU;
+        d.is_fpu = true;
+        if (!fp_format) {
+            d.legal = false;
+        } else if (operation <= 3U) {
+            d.writes_frd = true;
+            d.use_frs1 = true;
+            d.use_frs2 = true;
+            if (!core_valid_fp_rm(funct3)) d.legal = false;
+        } else if (operation == 0x0bU) {
+            d.writes_frd = true;
+            d.use_frs1 = true;
+            if (rs2_field != 0U || !core_valid_fp_rm(funct3)) d.legal = false;
+        } else if (operation == 0x04U) {
+            d.writes_frd = true;
+            d.use_frs1 = true;
+            d.use_frs2 = true;
+            if (funct3 > 2U) d.legal = false;
+        } else if (operation == 0x05U) {
+            d.writes_frd = true;
+            d.use_frs1 = true;
+            d.use_frs2 = true;
+            if (funct3 > 1U) d.legal = false;
+        } else if (operation == 0x08U) {
+            d.writes_frd = true;
+            d.use_frs1 = true;
+            bool conversion_pair = (funct7 == 0x20U && rs2_field == 1U) ||
+                                   (funct7 == 0x21U && rs2_field == 0U);
+            if (!conversion_pair || !core_valid_fp_rm(funct3)) d.legal = false;
+        } else if (operation == 0x14U) {
+            d.writes_rd = true;
+            d.use_frs1 = true;
+            d.use_frs2 = true;
+            if (funct3 > 2U) d.legal = false;
+        } else if (operation == 0x18U) {
+            d.writes_rd = true;
+            d.use_frs1 = true;
+            if (rs2_field > 3U || !core_valid_fp_rm(funct3)) d.legal = false;
+        } else if (operation == 0x1aU) {
+            d.writes_frd = true;
+            d.use_rs1 = true;
+            if (rs2_field > 3U || !core_valid_fp_rm(funct3)) d.legal = false;
+        } else if (operation == 0x1cU) {
+            d.writes_rd = true;
+            d.use_frs1 = true;
+            if (rs2_field != 0U || funct3 > 1U) d.legal = false;
+        } else if (operation == 0x1eU) {
+            d.writes_frd = true;
+            d.use_rs1 = true;
+            if (rs2_field != 0U || funct3 != 0U) d.legal = false;
+        } else {
+            d.legal = false;
+        }
+    } else if (opcode == 0x03U) {
+        d.is_load = true;
+        d.writes_rd = true;
+        d.use_rs1 = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst >> 20), 12);
+        if (funct3 == 0U) d.mem_width = 1U;
+        else if (funct3 == 1U) d.mem_width = 2U;
+        else if (funct3 == 2U) d.mem_width = 4U;
+        else if (funct3 == 3U) d.mem_width = 8U;
+        else if (funct3 == 4U) { d.mem_width = 1U; d.mem_unsigned = true; }
+        else if (funct3 == 5U) { d.mem_width = 2U; d.mem_unsigned = true; }
+        else if (funct3 == 6U) { d.mem_width = 4U; d.mem_unsigned = true; }
+        else d.legal = false;
+    } else if (opcode == 0x23U) {
+        uint64_t imm = ((static_cast<uint64_t>(inst >> 25) & 0x7fULL) << 5) |
+                       (static_cast<uint64_t>(inst >> 7) & 0x1fULL);
+        d.is_store = true;
+        d.use_rs1 = true;
+        d.use_rs2 = true;
+        d.imm = core_sign_extend(imm, 12);
+        if (funct3 == 0U) d.mem_width = 1U;
+        else if (funct3 == 1U) d.mem_width = 2U;
+        else if (funct3 == 2U) d.mem_width = 4U;
+        else if (funct3 == 3U) d.mem_width = 8U;
+        else d.legal = false;
+    } else if (opcode == 0x13U) {
+        d.writes_rd = true;
+        d.use_rs1 = true;
+        d.use_imm = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst >> 20), 12);
+        if (funct3 == 0U) d.alu_op = static_cast<uint8_t>(CORE_ALU_ADD);
+        else if (funct3 == 2U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SLT);
+        else if (funct3 == 3U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SLTU);
+        else if (funct3 == 4U) d.alu_op = static_cast<uint8_t>(CORE_ALU_XOR);
+        else if (funct3 == 6U) d.alu_op = static_cast<uint8_t>(CORE_ALU_OR);
+        else if (funct3 == 7U) d.alu_op = static_cast<uint8_t>(CORE_ALU_AND);
+        else if (funct3 == 1U && funct6 == 0U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SLL);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x3fU);
+        } else if (funct3 == 5U && funct6 == 0U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SRL);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x3fU);
+        } else if (funct3 == 5U && funct6 == 0x10U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SRA);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x3fU);
+        } else d.legal = false;
+    } else if (opcode == 0x1bU) {
+        d.writes_rd = true;
+        d.use_rs1 = true;
+        d.use_imm = true;
+        d.word_op = true;
+        d.imm = core_sign_extend(static_cast<uint64_t>(inst >> 20), 12);
+        if (funct3 == 0U) d.alu_op = static_cast<uint8_t>(CORE_ALU_ADD);
+        else if (funct3 == 1U && funct7 == 0U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SLL);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x1fU);
+        } else if (funct3 == 5U && funct7 == 0U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SRL);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x1fU);
+        } else if (funct3 == 5U && funct7 == 0x20U) {
+            d.alu_op = static_cast<uint8_t>(CORE_ALU_SRA);
+            d.imm = static_cast<uint64_t>((inst >> 20) & 0x1fU);
+        } else d.legal = false;
+    } else if (opcode == 0x33U || opcode == 0x3bU) {
+        d.writes_rd = true;
+        d.use_rs1 = true;
+        d.use_rs2 = true;
+        d.word_op = (opcode == 0x3bU);
+        if (funct7 == 0x00U) {
+            if (funct3 == 0U) d.alu_op = static_cast<uint8_t>(CORE_ALU_ADD);
+            else if (funct3 == 1U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SLL);
+            else if (funct3 == 2U && !d.word_op) d.alu_op = static_cast<uint8_t>(CORE_ALU_SLT);
+            else if (funct3 == 3U && !d.word_op) d.alu_op = static_cast<uint8_t>(CORE_ALU_SLTU);
+            else if (funct3 == 4U && !d.word_op) d.alu_op = static_cast<uint8_t>(CORE_ALU_XOR);
+            else if (funct3 == 5U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SRL);
+            else if (funct3 == 6U && !d.word_op) d.alu_op = static_cast<uint8_t>(CORE_ALU_OR);
+            else if (funct3 == 7U && !d.word_op) d.alu_op = static_cast<uint8_t>(CORE_ALU_AND);
+            else d.legal = false;
+        } else if (funct7 == 0x20U) {
+            if (funct3 == 0U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SUB);
+            else if (funct3 == 5U) d.alu_op = static_cast<uint8_t>(CORE_ALU_SRA);
+            else d.legal = false;
+        } else if (funct7 == 0x01U) {
+            d.is_muldiv = true;
+            if (funct3 == 0U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_MUL);
+            else if (!d.word_op && funct3 == 1U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_MULH);
+            else if (!d.word_op && funct3 == 2U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_MULHSU);
+            else if (!d.word_op && funct3 == 3U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_MULHU);
+            else if (funct3 == 4U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_DIV);
+            else if (funct3 == 5U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_DIVU);
+            else if (funct3 == 6U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_REM);
+            else if (funct3 == 7U) d.muldiv_op = static_cast<uint8_t>(CORE_MDU_REMU);
+            else d.legal = false;
+        } else d.legal = false;
+    } else if (opcode == 0x2fU) {
+        uint32_t f = funct3.to<uint32_t>();
+        uint32_t kind = inst >> 27;
+        d.legal = (f == 2 || f == 3) &&
+            (kind == 0 || kind == 1 || (kind == 2 && d.rs2 == 0) || kind == 3 ||
+             kind == 4 || kind == 8 || kind == 12 || kind == 16 || kind == 20 ||
+             kind == 24 || kind == 28);
+        d.use_rs1 = true;
+        d.use_rs2 = kind != 2;
+        d.writes_rd = true;
+        d.mem_width = f == 2 ? 4 : 8;
+    } else if (opcode == 0x73U && inst != 0x73U && inst != 0x00100073U) {
+        // Privilege checks CSR access and the exact SYSTEM encoding at retirement.
+        d.is_system = true;
+        d.writes_rd = (funct3 & 3U) != 0;
+        d.use_rs1 = funct3 >= 1U && funct3 <= 3U;
+    } else if (opcode == 0x0fU && funct3 <= 1U) {
+        d.is_fence = true;
+    } else {
+        d.legal = false;
+    }
 
-STRUCT(BranchPrediction) {
-    uint64_t next_pc;
-    bool hit;
-    bool taken;
-};
+    if (!d.legal) {
+        d.writes_rd = false;
+        d.writes_frd = false;
+        d.use_rs1 = false;
+        d.use_rs2 = false;
+        d.use_frs1 = false;
+        d.use_frs2 = false;
+        d.use_frs3 = false;
+        d.is_load = false;
+        d.is_store = false;
+        d.is_muldiv = false;
+        d.is_fpu = false;
+        d.is_float_mem = false;
+        d.is_system = false;
+    }
+    return d;
+}
 
-STRUCT(BranchUpdate) {
-    uint64_t pc;
-    uint64_t target;
-    uint64_t actual_next_pc;
-    uint64_t predicted_next_pc;
-    bool predicted_hit;
-    bool conditional;
-    bool taken;
-};
+inline bool branch_taken(uint8_t kind, uint64_t a, uint64_t b) {
+    if (kind == CORE_BR_EQ) return a == b;
+    if (kind == CORE_BR_NE) return a != b;
+    if (kind == CORE_BR_LT) return int64_t(a) < int64_t(b);
+    if (kind == CORE_BR_GE) return int64_t(a) >= int64_t(b);
+    return kind == CORE_BR_LTU ? a < b : a >= b;
+}
 
-STRUCT(BranchPredictorStats) {
-    uint64_t prediction_count;
-    uint64_t misprediction_count;
-    uint64_t btb_hit_count;
-};
+inline uint8_t interrupt_code(const CoreCsrs &p, uint64_t pins) {
+    uint64_t ready = (p.mip | pins) & p.mie;
+    uint64_t machine = p.mode < 3 || (p.status & 8) ? ready & ~p.mideleg : 0;
+    uint64_t supervisor = p.mode == 0 || (p.mode == 1 && (p.status & 2)) ? ready & p.mideleg : 0;
+    uint64_t eligible = machine ? machine : supervisor;
+    if (eligible & 2048) return 11;
+    if (eligible & 8) return 3;
+    if (eligible & 128) return 7;
+    if (eligible & 512) return 9;
+    if (eligible & 2) return 1;
+    if (eligible & 32) return 5;
+    return 0;
+}
 
-STRUCT(CoreDecodedInst) {
-    bool legal;
-    bool writes_rd;
-    bool writes_frd;
-    bool use_rs1;
-    bool use_rs2;
-    bool use_frs1;
-    bool use_frs2;
-    bool use_frs3;
-    bool use_imm;
-    bool word_op;
-    bool is_lui;
-    bool is_auipc;
-    bool is_jal;
-    bool is_jalr;
-    bool is_branch;
-    bool is_load;
-    bool is_store;
-    bool is_fence;
-    bool is_muldiv;
-    bool is_fpu;
-    bool is_float_mem;
-    bool is_fp_csr;
-    uint8_t rd;
-    uint8_t rs1;
-    uint8_t rs2;
-    uint8_t frs3;
-    uint8_t alu_op;
-    uint8_t branch_op;
-    uint8_t mem_width;
-    bool mem_unsigned;
-    uint8_t muldiv_op;
-    uint32_t inst;
-    uint64_t imm;
-};
+inline CoreTranslate core_translation(const CoreCsrs &p, bool fetch) {
+    CoreTranslate req{};
+    req.satp = p.satp;
+    req.mode = p.mode;
+    if (!fetch && (p.status & (1U << 17))) req.mode = (p.status >> 11) & 3;
+    req.sum = (p.status & (1U << 18)) != 0;
+    req.mxr = (p.status & (1U << 19)) != 0;
+    req.fetch = fetch;
+    return req;
+}
 
-STRUCT(CoreIfIdStage) {
-    bool valid;
-    uint64_t pc;
-    uint64_t predicted_next_pc;
-    bool prediction_hit;
-    uint32_t inst;
-};
+inline uint64_t amo_update(uint32_t kind, uint64_t old, uint64_t src, bool word) {
+    if (word) src = core_sign_extend_32(src);
+    if (kind == 0) return old + src;
+    if (kind == 1) return src;
+    if (kind == 4) return old ^ src;
+    if (kind == 8) return old | src;
+    if (kind == 12) return old & src;
+    bool less = kind < 24 ? int64_t(old) < int64_t(src) : old < src;
+    return less == ((kind & 4) == 0) ? old : src;
+}
 
-STRUCT(CoreIdExStage) {
-    bool valid;
-    uint64_t pc;
-    uint64_t predicted_next_pc;
-    bool prediction_hit;
-    uint64_t rs1_value;
-    uint64_t rs2_value;
-    uint64_t frs1_value;
-    uint64_t frs2_value;
-    uint64_t frs3_value;
-    CoreDecodedInst dec;
-};
+// Expand RV64C into ordinary decoder input. Keep the original length and
+// bits alongside the expanded instruction for link addresses and precise exceptions.
+inline uint32_t encode_i(uint32_t op, uint32_t rd, uint32_t f, uint32_t rs, uint32_t imm) {
+    return op | rd << 7 | f << 12 | rs << 15 | imm << 20;
+}
 
-STRUCT(CoreExMemStage) {
-    bool valid;
-    uint64_t pc;
-    uint32_t inst;
-    bool writes_rd;
-    bool writes_frd;
-    uint8_t rd;
-    uint64_t result;
-    bool is_load;
-    bool is_store;
-    bool is_float_mem;
-    uint8_t mem_width;
-    bool mem_unsigned;
-    uint64_t mem_addr;
-    uint64_t store_data;
-    uint8_t fflags;
-    bool writes_fflags;
-    uint8_t new_fflags;
-    bool writes_frm;
-    uint8_t new_frm;
-    bool error;
-    uint8_t error_code;
-    uint64_t error_value;
-};
+inline uint32_t compact_mem(bool store, bool fp, bool word, uint32_t base, uint32_t reg, uint32_t off) {
+    uint32_t op = (store ? 0x23U : 3U) | (fp ? 4U : 0U);
+    uint32_t f = word ? 2U : 3U;
+    if (!store) return encode_i(op, reg, f, base, off);
+    return encode_i(op, off & 31U, f, base, reg) | (off >> 5) << 25;
+}
 
-STRUCT(CoreMemWbStage) {
-    bool valid;
-    uint64_t pc;
-    uint32_t inst;
-    bool writes_rd;
-    bool writes_frd;
-    uint8_t rd;
-    uint64_t wb_data;
-    uint8_t fflags;
-    bool writes_fflags;
-    uint8_t new_fflags;
-    bool writes_frm;
-    uint8_t new_frm;
-    bool error;
-    uint8_t error_code;
-    uint64_t error_value;
-};
+inline uint32_t expand_c(uint32_t x) {
+    uint32_t q = x & 3U, f = x >> 13, h = (x >> 12) & 1U;
+    uint32_t rd = (x >> 7) & 31U, rs = (x >> 2) & 31U;
+    uint32_t a = 8U + (rd & 7U), b = 8U + (rs & 7U);
+    uint32_t sh = h << 5 | rs;
+    uint32_t imm = static_cast<uint32_t>(core_sign_extend(sh, 6));
+    if (q == 0) {
+        if (f == 0) {
+            uint32_t n = (x >> 7 & 15) << 6 | (x >> 11 & 3) << 4 |
+                         (x >> 5 & 1) << 3 | (x >> 6 & 1) << 2;
+            return n ? encode_i(0x13, b, 0, 2, n) : 0;
+        }
+        if (f == 4) return 0;
+        bool word = (f & 3) == 2;
+        uint32_t off = (x >> 10 & 7) << 3 | (x >> 5 & 1) << 6 |
+                       (x >> 6 & 1) << (word ? 2 : 7);
+        return compact_mem(f >= 4, (f & 3) == 1, word, a, b, off);
+    }
+    if (q == 1) {
+        if (f == 0) return encode_i(0x13, rd, 0, rd, imm);
+        if (f == 1) return rd ? encode_i(0x1b, rd, 0, rd, imm) : 0;
+        if (f == 2) return encode_i(0x13, rd, 0, 0, imm);
+        if (f == 3) {
+            if (!imm) return 0;
+            if (rd != 2) return 0x37U | rd << 7 | imm << 12;
+            uint32_t n = h << 9 | (x >> 3 & 3) << 7 | (x >> 5 & 1) << 6 |
+                         (x >> 2 & 1) << 5 | (x >> 6 & 1) << 4;
+            return encode_i(0x13, 2, 0, 2, static_cast<uint32_t>(core_sign_extend(n, 10)));
+        }
+        if (f == 4) {
+            uint32_t mode = x >> 10 & 3;
+            if (mode < 2) return encode_i(0x13, a, 5, a, sh | mode << 10);
+            if (mode == 2) return encode_i(0x13, a, 7, a, imm);
+            uint32_t op = x >> 5 & 3;
+            if (h && op >= 2) return 0;
+            uint32_t fun = (h || !op) ? 0 : (op == 1 ? 4 : op + 4);
+            return encode_i(h ? 0x3b : 0x33, a, fun, a, b) | (!op ? 1U << 30 : 0U);
+        }
+        if (f == 5) {
+            uint32_t n = h << 11 | (x >> 8 & 1) << 10 | (x >> 9 & 3) << 8 |
+                         (x >> 6 & 1) << 7 | (x >> 7 & 1) << 6 | (x >> 2 & 1) << 5 |
+                         (x >> 11 & 1) << 4 | (x >> 3 & 7) << 1;
+            return 0x6fU | (n & 0x7feU) << 20 | (h ? 0x801ff000U : 0U);
+        }
+        uint32_t off = h << 8 | (x >> 5 & 3) << 6 | (x >> 2 & 1) << 5 |
+                       (x >> 10 & 3) << 3 | (x >> 3 & 3) << 1;
+        return 0x63U | a << 15 | (f & 1) << 12 | (off & 30) << 7 |
+               (off & 0x1e0U) << 20 | (h ? 0xe0000080U : 0U);
+    }
+    if (f == 0) return encode_i(0x13, rd, 1, rd, sh);
+    if (f == 4) {
+        if (rs) return encode_i(0x33, rd, 0, h ? rd : 0, rs);
+        if (rd) return encode_i(0x67, h, 0, rd, 0);
+        return h ? 0x00100073U : 0;
+    }
+    bool word = (f & 3) == 2;
+    bool fp = (f & 3) == 1;
+    if (f < 4) {
+        if (!fp && !rd) return 0;
+        uint32_t off = h << 5 | (word ? (rs & 3) << 6 | (rs & 28)
+                                     : (rs & 7) << 6 | (rs & 24));
+        return compact_mem(false, fp, word, 2, rd, off);
+    }
+    uint32_t off = word ? (x >> 7 & 3) << 6 | (x >> 9 & 15) << 2
+                        : (x >> 7 & 7) << 6 | (x >> 10 & 7) << 3;
+    return compact_mem(true, fp, word, 2, rs, off);
+}
 
-STRUCT(CoreStatus) {
-    uint64_t cycle_count;
-    uint64_t instret_count;
-    uint64_t next_fetch_pc;
-    bool if_id_valid;
-    bool id_ex_valid;
-    bool ex_mem_valid;
-    bool mem_wb_valid;
-    bool muldiv_busy;
-    uint32_t muldiv_remaining;
-    bool fpu_busy;
-    uint8_t fflags;
-    uint8_t frm;
-    bool error_pending;
-    uint8_t error_code;
-    uint64_t error_pc;
-    uint32_t error_inst;
-    uint64_t error_value;
-};
+inline bool core_naturally_aligned(uint64_t addr, uint8_t width) {
+    return (addr & (static_cast<uint64_t>(width) - 1ULL)) == 0ULL;
+}
 
-STRUCT(CoreMduStatus) {
-    bool busy;
-    uint32_t remaining;
-};
+inline uint64_t core_load_extend(uint64_t value, uint8_t width, bool is_unsigned) {
+    if (width == 1U) {
+        uint64_t v = value & 0xffULL;
+        return is_unsigned ? v : core_sign_extend(v, 8);
+    }
+    if (width == 2U) {
+        uint64_t v = value & 0xffffULL;
+        return is_unsigned ? v : core_sign_extend(v, 16);
+    }
+    if (width == 4U) {
+        uint64_t v = value & 0xffffffffULL;
+        return is_unsigned ? v : core_sign_extend(v, 32);
+    }
+    return value;
+}
 
-ALIAS(CoreRegisterFile, uint64_t, dims=[32]);
-ALIAS(CoreFloatRegisterFile, uint64_t, dims=[32]);
+inline uint64_t core_alu_execute(const CoreDecodedInst &d, uint64_t lhs, uint64_t rhs) {
+    uint64_t result = 0;
+    Int<6> shamt = rhs & (d.word_op ? 31ULL : 63ULL);
+    if (d.alu_op == CORE_ALU_ADD) result = lhs + rhs;
+    else if (d.alu_op == CORE_ALU_SUB) result = lhs - rhs;
+    else if (d.alu_op == CORE_ALU_SLL) {
+        result = d.word_op ? static_cast<uint64_t>(static_cast<uint32_t>(lhs) << shamt.to<uint32_t>())
+                            : (lhs << shamt.to<uint32_t>());
+    } else if (d.alu_op == CORE_ALU_SLT) {
+        result = (static_cast<int64_t>(lhs) < static_cast<int64_t>(rhs)) ? 1ULL : 0ULL;
+    } else if (d.alu_op == CORE_ALU_SLTU) result = (lhs < rhs) ? 1ULL : 0ULL;
+    else if (d.alu_op == CORE_ALU_XOR) result = lhs ^ rhs;
+    else if (d.alu_op == CORE_ALU_SRL) {
+        result = d.word_op ? static_cast<uint64_t>(static_cast<uint32_t>(lhs) >> shamt.to<uint32_t>())
+                            : (lhs >> shamt.to<uint32_t>());
+    } else if (d.alu_op == CORE_ALU_SRA) {
+        result = d.word_op ? static_cast<uint64_t>(static_cast<int32_t>(lhs) >> shamt.to<uint32_t>()) :
+                             static_cast<uint64_t>(static_cast<int64_t>(lhs) >> shamt.to<uint32_t>());
+    } else if (d.alu_op == CORE_ALU_OR) result = lhs | rhs;
+    else if (d.alu_op == CORE_ALU_AND) result = lhs & rhs;
+    return d.word_op ? core_sign_extend_32(result) : result;
+}
+}

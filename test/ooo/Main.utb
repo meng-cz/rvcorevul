@@ -1,0 +1,63 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../CoreHarness.hpp"
+#include "../../src/header.uh"
+
+TOP("../../src/ooo/CoreOOO.vul");
+PROJECT("../../src");
+
+GLOBAL() {
+    Harness machine;
+}
+
+SERVICE(interrupts, RESP(uint64_t) pending) {
+    pending = machine.interrupts();
+}
+SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    data = machine.pte(addr);
+}
+SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) {
+    data = machine.pte(addr);
+}
+
+SERVICE(ifetch, ARG(uint64_t) addr, RESP(uint64_t) bytes) {
+    bytes = machine.fetch(addr);
+}
+
+SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
+        ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted) {
+    accepted = machine.access(addr, write, data, mask, id);
+}
+
+SERVICE(dmem_response, RESP(bool) valid, RESP(uint8_t) id, RESP(uint64_t) data) {
+    valid = machine.response(id, data);
+}
+
+QUERY(memory_counters, OooLsuStats);
+QUERY(status, CoreStatus);
+QUERY(privilege, CoreCsrs);
+QUERY(registers, CoreRegisterFile);
+QUERY(float_registers, CoreFloatRegisterFile);
+QUERY(branch_stats, BranchPredictorStats);
+QUERY(frontend_stats, OooPredictionStats);
+QUERY(dual_issue, uint64_t);
+QUERY(dual_retire, uint64_t);
+QUERY(bypasses, uint64_t);
+QUERY(squashed, uint64_t);
+QUERY(stale_results, uint64_t);
+
+SIMULATION() {
+    if (machine.setup()) {
+        machine.coremark.run([&]() { sim_reset(); }, [&]() { machine.advance(); sim_nextcycle(); },
+                             [&]() { return status(); }, [&]() { return branch_stats(); });
+    } else {
+        sim_reset();
+        while (!machine.finished(status(), privilege())) {
+            machine.advance();
+            sim_nextcycle();
+        }
+        machine.dump(status(), registers(), float_registers());
+    }
+    machine.report_frontend(frontend_stats());
+    machine.report(status(), dual_issue(), dual_retire(), bypasses(), squashed(), stale_results(), memory_counters());
+}

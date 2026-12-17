@@ -1,0 +1,80 @@
+#pragma once
+
+#include <defhelper.hpp>
+
+#include "../header.uh"
+
+INTERFACE() {
+    PARAMETER(ENABLE_DYNAMIC, 1);
+    SERVICE(predict, ARG(uint64_t) pc, RESP(BranchPrediction) prediction);
+    SERVICE(update, ARG(bool) enable, ARG(BranchUpdate) update_info);
+    QUERY(stats, BranchPredictorStats);
+}
+
+STRUCT(BtbEntry) {
+    uint64_t target;
+    bool conditional;
+    Int<2> counter;
+};
+
+// Tag by halfword, index by word to keep every set usable by RV64I.
+// IF and EX independently
+// read the old entry, including when both stages access the same set.
+MAP(btb, uint64_t, BtbEntry, sets=CORE_BTB_ENTRIES, read_ports=2,
+    KeyHash(uint64_t, key >> 1U));
+
+REGISTER(prediction_count, uint64_t);
+REGISTER(misprediction_count, uint64_t);
+REGISTER(btb_hit_count, uint64_t);
+
+SERVICE(predict, ARG(uint64_t) pc, RESP(BranchPrediction) prediction) {
+    prediction.hit = false;
+    prediction.taken = false;
+    prediction.next_pc = pc + 4ULL;
+    if (ENABLE_DYNAMIC != 0) {
+        bool hit = btb.read<0>(pc >> 1U);
+        BtbEntry entry = btb.value<0>();
+        bool taken = hit && (!entry.conditional || entry.counter >= 2U);
+        prediction.hit = hit;
+        prediction.taken = taken;
+        if (taken) prediction.next_pc = entry.target;
+    }
+}
+
+SERVICE(update, ARG(bool) enable, ARG(BranchUpdate) update_info) {
+    if (!enable) return;
+    prediction_count.setnext(prediction_count + 1ULL);
+    if (update_info.actual_next_pc != update_info.predicted_next_pc) {
+        misprediction_count.setnext(misprediction_count + 1ULL);
+    }
+    if (update_info.predicted_hit) {
+        btb_hit_count.setnext(btb_hit_count + 1ULL);
+    }
+
+    if (ENABLE_DYNAMIC != 0) {
+        uint64_t key = update_info.pc >> 1U;
+        bool hit = btb.read<1>(key);
+        BtbEntry old = btb.value<1>();
+        BtbEntry next{};
+        next.conditional = update_info.conditional;
+        next.target = hit && update_info.conditional && !update_info.taken
+                    ? old.target : update_info.target;
+        // New branches start weakly not taken. Train only matching branches.
+        next.counter = 1U;
+        if (hit && old.conditional && update_info.conditional) {
+            bool hi = static_cast<bool>(old.counter.at<1>());
+            bool lo = static_cast<bool>(old.counter.at<0>());
+            next.counter.at<1>() = update_info.taken ? (hi || lo) : (hi && lo);
+            next.counter.at<0>() = update_info.taken ? (hi || !lo) : (hi && !lo);
+        }
+        btb.writenext(key, next);
+    }
+}
+
+QUERY(stats, BranchPredictorStats) {
+    BranchPredictorStats result;
+    result.prediction_count = prediction_count;
+    result.misprediction_count = misprediction_count;
+    result.btb_hit_count = btb_hit_count;
+    return result;
+}
