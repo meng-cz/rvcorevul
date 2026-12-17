@@ -120,7 +120,7 @@ SIMULATION() {
         }
         // Per-class response latency of the timing-accurate datapath:
         // misc 20, f2i/op8/op26 21, i2f(op24) 26, add/sub 21/31,
-        // mul 21/86, fused 21/98, div/sqrt 22 immediate / 87 iterative.
+        // mul 21/26, fused 21/38, div/sqrt 22 immediate / 87 iterative.
         uint32_t minimum_latency = 20U;
         uint32_t expected_latency = 20U;
         if (iterative) {
@@ -128,13 +128,13 @@ SIMULATION() {
             expected_latency = 87U;
         } else if (opcode == 0x43U || opcode == 0x47U || opcode == 0x4bU || opcode == 0x4fU) {
             minimum_latency = 21U;
-            expected_latency = 98U;
+            expected_latency = 38U;
         } else if (operation == 0x00U || operation == 0x01U) {
             minimum_latency = 21U;
             expected_latency = 31U;
         } else if (operation == 0x02U) {
             minimum_latency = 21U;
-            expected_latency = 86U;
+            expected_latency = 26U;
         } else if (operation == 0x18U) {
             minimum_latency = 26U;
             expected_latency = 26U;

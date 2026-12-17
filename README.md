@@ -6,15 +6,26 @@
 |---|---|---|---|---|
 | 五级顺序核及缓存 | [src/inorder](src/inorder/) | [test/inorder](test/inorder/README.md) | `make test-inorder` | `make test-rtl-inorder` |
 | 双发射乱序核 | [src/ooo](src/ooo/) | [test/ooo](test/ooo/) | `make test-ooo` | `make test-rtl-ooo` |
+| 一致性多核 Cache | [src/cache](index.ai.md#多核一致性缓存) | [test/cache](test/cache/README.md) | `make test-coherence test-coherence-4` | `make test-rtl-coherence test-rtl-coherence-4` |
 | 共用浮点单元 | [FPU](src/common/FPU.vul) | [test/fpu](test/fpu/) | `make test-fpu` | `make test-rtl-fpu` |
 
-顺序核的无缓存顶层 [Core](src/inorder/Core.vul) 可切换静态和动态分支预测，带缓存顶层 [CachedCore](src/inorder/cache/CachedCore.vul) 接入独立的 L1 指令和数据缓存、共享 L2 和主存时序模型。两种顶层都支持 16/32 位混合取指、LR/SC、AMO、M/S/U 模式与 Sv39/Sv48。新增端口和状态更新顺序见[顺序核代码索引](src/inorder/index.ai.md)。
+顺序核的无缓存顶层 [Core](src/inorder/Core.vul) 可切换静态和动态分支预测，带缓存顶层 [CachedCore](src/inorder/cache/CachedCore.vul) 接入独立的 L1 指令和数据缓存、共享 L2 和主存时序模型。两种顶层都支持 16/32 位混合取指、LR/SC、AMO、M/S/U 模式与 Sv39/Sv48。新增端口和状态更新顺序见[顺序核代码索引](index.ai.md#五级顺序核)。
 
-[RV64GC 乱序核心](src/ooo/CoreOOO.vul) 使用 16 项重排序缓冲区，支持双发射、双提交、寄存器重命名和分支推测。各级的模块入口、状态归属和同拍更新顺序见[乱序核代码索引](src/ooo/index.ai.md)。支持 [M、S、U 模式和 Sv39、Sv48 分页](test/ooo/privilege.md)，可用 `make test-ooo-priv` 运行专项测试。
+[RV64GC 乱序核心](src/ooo/CoreOOO.vul) 使用 16 项重排序缓冲区，支持双发射、双提交、寄存器重命名和分支推测。各级的模块入口、状态归属和同拍更新顺序见[乱序核代码索引](index.ai.md#双发射乱序核)。支持 [M、S、U 模式和 Sv39、Sv48 分页](test/ooo/privilege.md)，可用 `make test-ooo-priv` 运行专项测试。
 
 [混合分支预测器](src/ooo/BranchFrontend.vul) 使用双路 BTB、返回地址栈和四张不同历史长度的 TAGE 表，可用 `make perf-ooo-bpu` 逐项比较预测效果。[异步 LSU](src/ooo/LSU.vul) 支持 4 笔在途读、乱序返回、逐字节转发和 4 项已提交写缓冲。
 
 在本目录运行 `python3 test/ooo/regress.py -j 4` 可独立验证乱序核及共用组件的 17 个模块，无需交叉编译器。筛选模块、切换到 Verilator 和查看日志的方法见[逐模块回归](test/ooo/README.md#逐模块回归)。`make test-ooo` 包括模块单测、整核 ISA、特权测试和两种 CoreMark 镜像。`make perf-ooo` 与五级核心比较同一镜像的模拟周期。硬件综合和 Verilator 仿真分别使用 `make synth-ooo` 和 `make test-rtl-ooo`。
+
+## 多核系统
+
+[InOrderCluster](src/cache/InOrderCluster.vul) 和 [OooCluster](src/cache/OooCluster.vul) 分别实例化同构的顺序核或乱序核。每个 hart 有独立的 L1I、L1D、页表遍历器和 `mhartid`。共享 L2 使用写直达和广播失效，按物理地址统一处理 LR/SC 和 AMO。多核模式按程序顺序发送数据请求，乱序核保留计算乱序执行能力。端口、访存排序和适用范围见[一致性 Cache 索引](index.ai.md#多核一致性缓存)。
+
+运行 `make test-coherence` 检查 Cache 单元和两种核心的单核、双核裸机程序。`make test-coherence-4` 追加四核竞争和内存序测试。`make test-rtl-coherence test-rtl-coherence-4` 在 Verilator 上运行相同的测试。详见[测试说明](test/cache/README.md)。
+
+## 仿真速度对照
+
+`make bench-speed` 使用相同的 C++ 编译器和 `-O3`，比较 `vulsimgen` 与 `vulrtlgen + Verilator` 的仿真吞吐量。覆盖无缓存顺序单核、无缓存乱序单核、顺序双核和乱序双核。构建参数、正确性检查与实测结果见[测速说明](test/bench/README.md)。
 
 ## 构建与仿真
 

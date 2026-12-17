@@ -3,6 +3,7 @@
 
 INTERFACE() {
     PARAMETER(RAM_BYTES, 131072);
+    PARAMETER(ENABLED, 1);
     SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events);
     // Posted writes are visible at acceptance. Every accepted read returns
     // exactly once on a later cycle, in any order, with its original ID.
@@ -33,8 +34,6 @@ ALIAS(Reads, Read, dims=[READ_SLOTS]);
 ALIAS(Stores, Store, dims=[STORE_SLOTS]);
 STRUCT(MemoryState) {
     Reads reads;
-    Stores stores;
-    uint8_t used;
     bool prefer_load;
     bool reserved;
     uint64_t address;
@@ -104,12 +103,12 @@ inline uint32_t select_load(const OooMemoryWindow &w, uint64_t limit) {
 
 // Fold committed writes first. The two physical spans of the ROB are
 // reduced separately, so wraparound never changes youngest-byte priority.
-inline Overlay forward(const OooMemoryWindow &w, const MemoryState &m,
+inline Overlay forward(const OooMemoryWindow &w, const Stores &stores, uint32_t used,
                        uint32_t age, const Store &target, uint32_t &waiting) {
     Overlay first{}, second{};
     for (uint32_t i = 0; i < STORE_SLOTS; ++i) {
-        if (i < m.used && m.stores[i].base == target.base)
-            overlay(first, m.stores[i]);
+        if (i < used && stores[i].base == target.base)
+            overlay(first, stores[i]);
     }
     for (uint32_t i = 0; i < OOO_ROB_SIZE; ++i) {
         const auto op = w.ops[i];
@@ -127,11 +126,24 @@ inline Overlay forward(const OooMemoryWindow &w, const MemoryState &m,
 }
 }
 
+// Four committed stores are visible to forwarding. The spare physical
+// slot permits an enqueue on the cycle a full four-entry window drains.
+// QUEUE checks available space before it applies the pending dequeue.
+ALIAS(Push, Store, dims=[1]);
+QUEUE(committed, Store, STORE_SLOTS + 1, enq_width=1, deq_width=STORE_SLOTS);
 REGISTER(state, MemoryState);
 REGISTER(counters, OooLsuStats);
 QUERY(stats, OooLsuStats) { return counters.get(); }
 
 SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
+    // Cluster builds route the ROB head directly to the coherent bus.
+    // Constant-fold the unused store FIFO, forwarding and response paths.
+    if (!ENABLED) {
+        events = OooMemoryEvents{};
+        return;
+    }
+    uint32_t used = committed.deqvalid();
+    Stores stores = committed.front(used);
     MemoryState m = state.get();
     OooLsuStats count = counters.get();
     OooMemoryEvents out{};
@@ -147,7 +159,7 @@ SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
     for (uint32_t i = 0; i < READ_SLOTS; ++i) {
         if ((occupied & (1U << i)) == 0) free_id = i;
     }
-    out.drained = empty && m.used == 0 && !m.rmw;
+    out.drained = empty && used == 0 && !m.rmw;
 
     // Keep IDs allocated through redirects. Validate the full ticket before
     // touching a ROB slot, even if the response arrives many wraps later.
@@ -183,7 +195,7 @@ SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
     const auto load = window.ops[index_of(ticket)];
     Store target = aligned(load);
     uint32_t waiting = 0;
-    Overlay bypass = forward(window, m, age, target, waiting);
+    Overlay bypass = forward(window, stores, used, age, target, waiting);
     bool wait = waiting != 0;
     bool chosen = age < OOO_ROB_SIZE;
     if (chosen && wait) ++count.blocked;
@@ -199,14 +211,14 @@ SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
     // One request per cycle. Alternate under contention, keeping all writes
     // in retirement order. A rejected transaction has no external effects.
     bool read = chosen && !wait && !covered && free_id < READ_SLOTS;
-    bool drain = m.used != 0 && (!read || !m.prefer_load);
+    bool drain = used != 0 && (!read || !m.prefer_load);
     bool ordered = active && (head.atomic || ((head.store || head.load) && head.address >= RAM_BYTES));
-    bool direct = ordered && empty && m.used == 0 && head.data_ready && (!head.sent || m.rmw);
+    bool direct = ordered && empty && used == 0 && head.data_ready && (!head.sent || m.rmw);
     bool sc = head.atomic && head.kind == 3;
     bool failed = sc && !(m.reserved && m.address == head.address && m.width == head.width);
     bool write = drain;
     Store request = target;
-    if (drain) request = m.stores[0];
+    if (drain) request = stores[0];
     if (direct) {
         write = head.store || sc || m.rmw;
         request = aligned(head);
@@ -225,8 +237,8 @@ SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
         dmem(request.base, write, request.data, request.mask, write ? uint8_t(0) : free_id, accepted);
         m.prefer_load = drain;
         if (accepted && drain) {
-            for (uint32_t i = 1; i < STORE_SLOTS; ++i) m.stores[i-1] = m.stores[i];
-            --m.used;
+            committed.deqnext(1);
+            --used;
         } else if (accepted && write) {
             m.reserved = false;
             out.completed = true;
@@ -245,9 +257,10 @@ SERVICE(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events) {
     // Only the head store can commit. Its bytes are visible to forwarding
     // before and after the handoff from the ROB to the committed FIFO.
     if (active && head.store && head.address < RAM_BYTES && head.data_ready) {
-        if (m.used < STORE_SLOTS) {
-            m.stores[m.used] = aligned(head);
-            ++m.used;
+        if (used < STORE_SLOTS) {
+            Push push{};
+            push[0] = aligned(head);
+            committed.enqnext(push, 1);
             ++count.buffered;
             out.stored = true;
             if ((head.address & ~7ULL) == (m.address & ~7ULL)) m.reserved = false;

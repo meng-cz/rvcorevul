@@ -1,0 +1,100 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include <chrono>
+#include "../../src/header.uh"
+
+TOP("../../src/cache/InOrderCluster.vul");
+PROJECT("../../src");
+PARAMETER(HARTS, 2);
+REQUEST(inspect, ARG(uint32_t) hart, RESP(CoreStatus) state, RESP(CoreCsrs) csrs);
+QUERY(hart_count, uint32_t);
+QUERY(stats, CoherenceStats);
+
+GLOBAL() {
+    uint8_t ram[131072]{};
+    uint8_t staged[64]{};
+    uint64_t device_word = 0;
+    uint32_t devices = 0;
+    uint64_t write_base = 0;
+    bool writing = false;
+    uint64_t pte(uint64_t addr) {
+        if ((addr & 7) || addr >= sizeof(ram)) std::abort();
+        uint64_t value = 0;
+        for (unsigned i = 0; i < 8; ++i) value |= uint64_t(ram[addr+i]) << (8*i);
+        return value;
+    }
+}
+SERVICE(backing_read, ARG(uint64_t) base, RESP(CacheLine) data) {
+    if ((base & 63) || base >= sizeof(ram)) std::abort();
+    CacheLine line = 0;
+    for (unsigned i = 0; i < 64; i += 8) line = line | CacheLine(pte(base+i)) << (8*i);
+    data = line;
+}
+SERVICE(backing_write, ARG(uint64_t) base, ARG(CacheLine) data) {
+    if ((base & 63) || base >= sizeof(ram) || writing) std::abort();
+    writing = true;
+    write_base = base;
+    for (unsigned i = 0; i < 64; ++i) staged[i] = (data >> (8*i)).to<uint8_t>();
+}
+SERVICE(device, ARG(CacheAccess) op, RESP(uint64_t) value) {
+    if (op.atomic || (op.addr & ~7ULL) != 0x10000000) std::abort();
+    unsigned shift = (op.addr & 7)*8;
+    uint64_t mask = (~0ULL >> (64 - 8*op.width)) << shift;
+    value = (device_word & mask) >> shift;
+    if (op.store) device_word = (device_word & ~mask) | ((op.data << shift) & mask);
+    ++devices;
+}
+SERVICE(interrupts, dims=[2], RESP(uint64_t) pending) { pending = 0; }
+SERVICE(ipte, dims=[2], ARG(uint64_t) addr, RESP(uint64_t) data) { data = pte(addr); }
+SERVICE(dpte, dims=[2], ARG(uint64_t) addr, RESP(uint64_t) data) { data = pte(addr); }
+
+SIMULATION() {
+    const char *path = std::getenv("CLUSTER_IMAGE");
+    if (!path) std::exit(2);
+    auto in = std::fopen(path, "rb");
+    if (!in || std::fread(ram, 1, sizeof(ram), in) != sizeof(ram)) std::exit(2);
+    std::fclose(in);
+    sim_reset();
+    unsigned cycles = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (; cycles < 400000; ++cycles) {
+        sim_nextcycle();
+        // PTE and line reads both sample the old image until the active edge.
+        if (writing) {
+            for (unsigned i = 0; i < 64; ++i) ram[write_base+i] = staged[i];
+            writing = false;
+        }
+        bool finished = true;
+        for (unsigned h = 0; h < hart_count(); ++h)
+            finished &= pte(0x10e00 + h*64) != 0;
+        if (finished) break;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    if (std::getenv("RV_TIMING"))
+        std::printf("TIMING cycles=%u ns=%lld\n", cycles + 1,
+                    (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    for (unsigned h = 0; h < hart_count(); ++h) {
+        CoreStatus s{};
+        CoreCsrs p{};
+        inspect(h, s, p);
+        std::printf("hart=%u mode=%u satp=%llx pc=%llx mcause=%llx epc=%llx tval=%llx retired=%llu\n",
+                    unsigned(p.hartid), unsigned(p.mode), (unsigned long long)p.satp,
+                    (unsigned long long)s.next_fetch_pc, (unsigned long long)p.mcause,
+                    (unsigned long long)p.mepc, (unsigned long long)p.mtval,
+                    (unsigned long long)s.instret_count);
+        sim_nextcycle();
+    }
+    auto c = stats();
+    std::printf("cycles=%u io=%u I=%llu D=%llu miss=%llu L2=%llu ram=%llu evict=%llu inv=%llu "
+                "amo=%llu sc=%llu fail=%llu contended=%llu\n", cycles, devices,
+                (unsigned long long)c.i_fills, (unsigned long long)c.d_hits,
+                (unsigned long long)c.d_misses, (unsigned long long)c.l2_hits,
+                (unsigned long long)c.l2_misses, (unsigned long long)c.replacements,
+                (unsigned long long)c.invalidations, (unsigned long long)c.amo,
+                (unsigned long long)c.sc_success, (unsigned long long)c.sc_fail,
+                (unsigned long long)c.contention);
+    auto out = std::fopen(std::getenv("CLUSTER_DUMP"), "wb");
+    if (!out || std::fwrite(ram, 1, sizeof(ram), out) != sizeof(ram)) std::exit(2);
+    std::fclose(out);
+    if (cycles == 400000) std::exit(3);
+}

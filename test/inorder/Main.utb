@@ -12,6 +12,8 @@ GLOBAL() {
     uint64_t read_addr = 0;
 }
 
+SERVICE(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes) { std::abort(); }
+SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) { std::abort(); }
 SERVICE(interrupts, RESP(uint64_t) pending) { pending = machine.interrupts(); }
 SERVICE(ipte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = machine.pte(addr); }
 SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { data = machine.pte(addr); }
@@ -50,10 +52,15 @@ SIMULATION() {
                              [&]() { return status(); }, [&]() { return branch_stats(); });
     } else {
         sim_reset();
+        const auto start = std::chrono::steady_clock::now();
         while (!machine.finished(status(), privilege())) {
             machine.advance();
             sim_nextcycle();
         }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (std::getenv("RV_TIMING"))
+            std::printf("TIMING cycles=%llu ns=%lld\n", (unsigned long long)machine.ticks(),
+                        (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
         machine.dump(status(), registers(), float_registers());
     }
     machine.report_inorder(status(), squashed());

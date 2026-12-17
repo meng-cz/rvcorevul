@@ -19,7 +19,7 @@ SIMULATION() {
         }
     };
     sim_reset();
-    auto calculate = [&](uint8_t kind, uint64_t a, uint64_t b, uint64_t c, bool negate = false) {
+    auto calculate = [&](uint8_t kind, uint64_t a, uint64_t b, uint64_t c, bool negate = false, unsigned delay = 3) {
         FpuArithRequest req{};
         req.is_double = true;
         req.arith_class = kind;
@@ -31,10 +31,10 @@ SIMULATION() {
         check(arith_in(req), "idle request not accepted");
         sim_nextcycle();
         FpuArithResult r{};
-        // A fused op includes 16 four-cycle partial products plus alignment and summation.
+        // FMUL and FMA share a three-stage significand multiplier.
         for (unsigned i = 0; i < 96; ++i) {
             // Delay polling to exercise the response holding state.
-            bool ready = i >= 3 && arith_out(r);
+            bool ready = i >= delay && arith_out(r);
             check(!arith_in(req), "overwrote pending operation");
             sim_nextcycle();
             if (ready) return r;
@@ -53,6 +53,7 @@ SIMULATION() {
     exact(calculate(1, one, two, 0), true, 1);
     exact(calculate(1, one, one, 0), true, 0); // RDN cancellation gives negative zero
     exact(calculate(2, two, three, 0), false, 6);
+    exact(calculate(2, two, three, 0, false, 25), false, 6); // hold beyond OVALID
     exact(calculate(3, two, three, one, true), true, 5);
     auto nan = calculate(2, 0, inf, 0);
     check(nan.direct && nan.value == 0x7ff8000000000000ULL && nan.flags == FP_FFLAG_NV,

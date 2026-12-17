@@ -4,6 +4,8 @@
 #include "../common/PageWalker.vul"
 
 INTERFACE() {
+    PARAMETER(COHERENT, 0);
+    REQUEST(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
     PARAMETER(RAM_BYTES, 131072);
     PARAMETER(IO_BASE, 268435456);
     REQUEST(dpte, ARG(uint64_t) addr, RESP(uint64_t) data);
@@ -18,7 +20,7 @@ INTERFACE() {
 CHILD_INSTANCE(PageWalker, dwalk, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
 CONNECT_CR_R(dwalk, pte, dpte);
 USE_CHILD_SERVICE(dwalk, translate, translate_data, ARG(CoreTranslate) req, RESP(CorePhysical) result);
-CHILD_INSTANCE(LSU, lsu, PARAM(RAM_BYTES)=RAM_BYTES);
+CHILD_INSTANCE(LSU, lsu, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(ENABLED)=1-COHERENT);
 CONNECT_CR_R(lsu, dmem, dmem);
 CONNECT_CR_R(lsu, dmem_response, dmem_response);
 USE_CHILD_SERVICE(lsu, step, memory_step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events);
@@ -27,7 +29,28 @@ QUERY(stats, OooLsuStats) { return memory_stats(); }
 
 SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
             RESP(OooMemoryEvents) events, RESP(uint32_t) index, RESP(CorePhysical) physical) {
-    memory_step(window, events);
+    if (COHERENT) {
+        // Issue only the oldest translated operation, once irrevocable. The
+        // cache is the sole owner of reservations and the atomic RMW point.
+        OooMemoryEvents ev{};
+        ev.drained = true;
+        const auto head = window.ops[ooo_slot(window.head)];
+        if (window.head != window.tail && !head.barrier && head.address_ready &&
+            head.data_ready && (head.load || head.store || head.atomic)) {
+            CacheAccess op{head.address, head.data, head.width, head.store, head.atomic, head.kind};
+            uint64_t result = 0;
+            bool done = false;
+            l1d(op, done, result);
+            ev.started = !head.sent;
+            ev.start_ticket = window.head;
+            ev.completed = done;
+            ev.ticket = window.head;
+            ev.drained = done;
+            ev.value = core_load_extend(result, head.width, head.zero_extend);
+            if (head.fp && head.width == 4) ev.value |= 0xffffffff00000000ULL;
+        }
+        events = ev;
+    } else memory_step(window, events);
     // The LSU sees only translated addresses. Walk the oldest outstanding
     // virtual address in parallel, using modular ages across ticket wrap.
     uint32_t walk_age = OOO_ROB_SIZE;
@@ -42,6 +65,12 @@ SERVICE(step, ARG(OooMemoryWindow) window, ARG(CoreTranslate) request,
     data.valid = walk_age < OOO_ROB_SIZE;
     data.va = mem.address;
     data.store = mem.store || (mem.atomic && mem.kind != 2);
-    translate_data(data, physical);
+    // Check the device PMA before the ROB replaces the VA with the PA.
+    // Faulting atomics must report the original virtual address in xtval.
+    CorePhysical translated{};
+    translate_data(data, translated);
+    if (COHERENT && translated.ready && !translated.fault && mem.atomic && translated.pa >= RAM_BYTES)
+        translated.fault = mem.kind == 2 ? TRAP_L_ACCESS : TRAP_S_ACCESS;
+    physical = translated;
     index = i;
 }

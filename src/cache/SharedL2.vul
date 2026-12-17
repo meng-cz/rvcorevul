@@ -1,0 +1,46 @@
+#pragma once
+#include "../header.uh"
+
+// Direct mapped, non-inclusive and write-through. The arbiter can supply a
+// clean L1 hit on a write, even if this line has already been evicted here.
+INTERFACE() {
+    PARAMETER(SETS, 32);
+    SERVICE(read, ARG(uint64_t) base, RESP(CacheLine) data, RESP(bool) hit);
+    SERVICE(publish, ARG(uint64_t) base, ARG(CacheLine) data);
+    REQUEST(backing_read, ARG(uint64_t) base, RESP(CacheLine) data);
+    REQUEST(backing_write, ARG(uint64_t) base, ARG(CacheLine) data);
+    QUERY(replacements, uint64_t);
+}
+
+// One way per set. MAP resolves simultaneous writes in port order,
+// so the dirty publication on port 1 supersedes a clean refill on 0.
+MAP(lines, uint64_t, CacheLine, sets=SETS, read_ports=2, write_ports=2,
+    KeyHash(uint64_t, key / CACHE_LINE_BYTES));
+// MAP exposes hits but no victim. Track occupancy for replacement counts.
+REGISTER(occupied, bool, dims=[SETS], ports=2);
+REGISTER(evictions, uint64_t, ports=2);
+QUERY(replacements, uint64_t) { return evictions.get(); }
+
+SERVICE(read, ARG(uint64_t) base, RESP(CacheLine) data, RESP(bool) hit) {
+    uint32_t set = cache_set(base, SETS);
+    bool found = lines.read<0>(base);
+    CacheLine value = lines.value<0>();
+    if (!found) {
+        backing_read(base, value);
+        lines.writenext<0>(base, value);
+        occupied.setnext<1>(set, true);
+        if (occupied[set]) evictions.setnext<1>(evictions.get() + 1);
+    }
+    data = value;
+    hit = found;
+}
+
+// A write on a read miss supersedes the clean refill in the same cycle.
+SERVICE(publish, ARG(uint64_t) base, ARG(CacheLine) data) {
+    uint32_t set = cache_set(base, SETS);
+    bool hit = lines.read<1>(base);
+    if (occupied[set] && !hit) evictions.setnext<0>(evictions.get() + 1);
+    lines.writenext<1>(base, data);
+    occupied.setnext<0>(set, true);
+    backing_write(base, data);
+}

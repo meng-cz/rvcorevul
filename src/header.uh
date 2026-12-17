@@ -83,6 +83,32 @@ STRUCT(CacheEntry) {
     CacheLine line;
 };
 
+// Coherent L1D requests carry a physical byte address and right-justified
+// data. Atomic kind is the A-extension funct5 (including zero for AMOADD).
+STRUCT(CacheAccess) {
+    uint64_t addr;
+    uint64_t data;
+    uint8_t width;
+    bool store;
+    bool atomic;
+    uint8_t kind;
+};
+
+STRUCT(CoherenceStats) {
+    uint64_t i_fills;
+    uint64_t d_hits;
+    uint64_t d_misses;
+    uint64_t invalidations;
+    uint64_t l2_hits;
+    uint64_t l2_misses;
+    uint64_t replacements;
+    uint64_t writes;
+    uint64_t sc_success;
+    uint64_t sc_fail;
+    uint64_t amo;
+    uint64_t contention;
+};
+
 STRUCT(CacheStats) {
     uint64_t hits;
     uint64_t misses;
@@ -376,6 +402,7 @@ CONFIG(TRAP_L_PAGE, 13);
 CONFIG(TRAP_S_PAGE, 15);
 
 STRUCT(CoreCsrs) {
+    uint64_t hartid;
     uint8_t mode;
     uint64_t status;
     uint64_t satp;

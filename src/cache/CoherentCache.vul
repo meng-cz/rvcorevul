@@ -1,0 +1,178 @@
+#pragma once
+#include "../header.uh"
+#include "SharedL2.vul"
+
+// Private split L1s with a shared, fair bus. A transaction samples the
+// latest data and publishes all invalidations at one clock edge.
+INTERFACE() {
+    PARAMETER(HARTS, 2);
+    PARAMETER(L1_SETS, 8);
+    PARAMETER(L2_SETS, 32);
+    PARAMETER(IO_BASE, 268435456);
+    SERVICE(l1i, dims=[HARTS], ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
+    SERVICE(l1d, dims=[HARTS], ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
+    REQUEST(backing_read, ARG(uint64_t) base, RESP(CacheLine) data);
+    REQUEST(backing_write, ARG(uint64_t) base, ARG(CacheLine) data);
+    REQUEST(device, ARG(CacheAccess) op, RESP(uint64_t) value);
+    QUERY(stats, CoherenceStats);
+}
+
+CHILD_INSTANCE(SharedL2, l2, PARAM(SETS)=L2_SETS);
+CONNECT_CR_R(l2, backing_read, backing_read);
+CONNECT_CR_R(l2, backing_write, backing_write);
+USE_CHILD_SERVICE(l2, read, refill, ARG(uint64_t) base, RESP(CacheLine) data, RESP(bool) hit);
+USE_CHILD_SERVICE(l2, publish, publish_line, ARG(uint64_t) base, ARG(CacheLine) data);
+USE_CHILD_QUERY(l2, replacements, replacements, uint64_t);
+
+ALIAS(Copies, CacheEntry, dims=[HARTS]);
+STRUCT(Reservation) {
+    bool valid;
+    uint64_t addr;
+    uint8_t width;
+};
+ALIAS(Reservations, Reservation, dims=[HARTS]);
+
+// Each set contains one independently tagged way per hart. Packing peers
+// together lets a broadcast invalidate exactly the matching lines.
+REGISTER(icache, Copies, dims=[L1_SETS]);
+REGISTER(dcache, Copies, dims=[L1_SETS]);
+REGISTER(reservations, Reservations);
+REGISTER(next_port, uint32_t);
+REGISTER(counters, CoherenceStats);
+REGISTER(i_addr, uint64_t, dims=[HARTS], ports=HARTS);
+REGISTER(i_req, bool, dims=[HARTS], ports=HARTS);
+REGISTER(i_ack, bool, dims=[HARTS]);
+REGISTER(d_op, CacheAccess, dims=[HARTS], ports=HARTS);
+REGISTER(d_req, bool, dims=[HARTS], ports=HARTS);
+REGISTER(d_ack, bool, dims=[HARTS]);
+REGISTER(d_seen, bool, dims=[HARTS], ports=HARTS);
+REGISTER(d_value, uint64_t, dims=[HARTS]);
+
+QUERY(stats, CoherenceStats) {
+    CoherenceStats s = counters.get();
+    s.replacements = replacements();
+    return s;
+}
+
+// Only misses use the bus. A redirected fetch can abandon its request.
+// A refill never delivers bytes to a later PC without a fresh tag check.
+SERVICE(l1i, dims=[HARTS], ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes) {
+    Copies row = icache[cache_set(addr, L1_SETS)];
+    CacheEntry e = row[IDX];
+    bool hit = e.valid && e.address == cache_line_base(addr);
+    done = hit;
+    bytes = hit ? cache_read_word(e.line, addr) : 0;
+    if (!hit && i_req[IDX] == i_ack[IDX]) {
+        i_addr.setnext<IDX>(IDX, addr);
+        i_req.setnext<IDX>(IDX, !i_req[IDX]);
+    }
+}
+
+// Hold the same operation until done. One toggle submits it and another
+// consumes its response. No retries can repeat a store, AMO or device read.
+SERVICE(l1d, dims=[HARTS], ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) {
+    bool ready = d_seen[IDX] != d_ack[IDX];
+    done = ready;
+    value = d_value[IDX];
+    if (ready) d_seen.setnext<IDX>(IDX, d_ack[IDX]);
+    else if (d_req[IDX] == d_ack[IDX]) {
+        d_op.setnext<IDX>(IDX, op);
+        d_req.setnext<IDX>(IDX, !d_req[IDX]);
+    }
+}
+
+TICK_IMPL() {
+    uint32_t first = next_port.get();
+    uint32_t chosen = 0, waiting = 0;
+    for (uint32_t i = 0; i < 2 * HARTS; ++i) {
+        uint32_t port = first + i;
+        if (port >= 2 * HARTS) port -= 2 * HARTS;
+        uint32_t id = port >> 1;
+        bool pending = (port & 1) ? d_req[id] != d_ack[id] : i_req[id] != i_ack[id];
+        if (pending) {
+            if (!waiting) chosen = port;
+            ++waiting;
+        }
+    }
+    if (!waiting) return;
+    next_port.setnext(chosen + 1 == 2 * HARTS ? 0 : chosen + 1);
+    CoherenceStats s = counters.get();
+    if (waiting > 1) ++s.contention;
+    uint32_t h = chosen >> 1;
+    bool fetch = !(chosen & 1);
+    CacheAccess op = d_op[h];
+    uint64_t addr = fetch ? i_addr[h] : op.addr;
+    uint64_t base = cache_line_base(addr);
+    uint32_t set = cache_set(addr, L1_SETS);
+    Copies ins = icache[set];
+    Copies data = dcache[set];
+    Reservations r = reservations.get();
+    bool lr = !fetch && op.atomic && op.kind == 2;
+    bool sc = !fetch && op.atomic && op.kind == 3;
+    bool amo = !fetch && op.atomic && !lr && !sc;
+    bool fail = sc && !(r[h].valid && r[h].addr == addr && r[h].width == op.width);
+    uint64_t value = 0;
+    if (sc) r[h].valid = false;
+    if (fail) {
+        ++s.sc_fail;
+        value = 1;
+    } else if (!fetch && (addr & ~7ULL) == IO_BASE) {
+        // Cores reject atomic operations on this non-atomic device PMA.
+        device(op, value);
+    } else {
+        CacheEntry copy = data[h];
+        CacheLine line = copy.line;
+        if (fetch || !copy.valid || copy.address != base) {
+            bool hit = false;
+            refill(base, line, hit);
+            if (hit) ++s.l2_hits;
+            else ++s.l2_misses;
+            if (fetch) ++s.i_fills;
+            else ++s.d_misses;
+        } else ++s.d_hits;
+
+        if (fetch) {
+            ins[h] = CacheEntry{true, false, base, line};
+        } else {
+            uint64_t old = cache_read_word(line, addr);
+            value = core_load_extend(old, op.width, true);
+            if (lr) r[h] = Reservation{true, addr, op.width};
+            if (op.store || sc || amo) {
+                uint64_t updated = op.data;
+                if (amo) {
+                    ++s.amo;
+                    bool word = op.width == 4;
+                    updated = amo_update(op.kind, word ? core_sign_extend_32(old) : old, op.data, word);
+                } else value = 0;
+                if (sc) ++s.sc_success;
+                uint8_t mask = uint8_t((1U << op.width) - 1U);
+                line = cache_write_word(line, addr, updated, mask);
+                publish_line(base, line);
+                ++s.writes;
+                for (uint32_t j = 0; j < HARTS; ++j) {
+                    if (ins[j].valid && ins[j].address == base) {
+                        ins[j].valid = false;
+                        ++s.invalidations;
+                    }
+                    if (j != h && data[j].valid && data[j].address == base) {
+                        data[j].valid = false;
+                        ++s.invalidations;
+                    }
+                    // Reservation granule is one aligned doubleword. Keep
+                    // it independent of replacement in either cache level.
+                    if ((r[j].addr >> 3) == (addr >> 3)) r[j].valid = false;
+                }
+            }
+            data[h] = CacheEntry{true, false, base, line};
+        }
+        icache.setnext<0>(set, ins);
+        dcache.setnext<0>(set, data);
+    }
+    if (fetch) i_ack.setnext<0>(h, i_req[h]);
+    else {
+        d_value.setnext<0>(h, value);
+        d_ack.setnext<0>(h, d_req[h]);
+    }
+    reservations.setnext(r);
+    counters.setnext(s);
+}

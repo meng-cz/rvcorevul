@@ -12,6 +12,8 @@ GLOBAL() {
     uint8_t ids[2]{};
     int returning = -1;
     unsigned loads = 0, stores = 0;
+    bool filling = false, allow_writes = false;
+    unsigned drained = 0;
 }
 
 REQUEST(step, ARG(OooMemoryWindow) window, RESP(OooMemoryEvents) events);
@@ -19,6 +21,12 @@ QUERY(stats, OooLsuStats);
 
 SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,
         ARG(uint8_t) mask, ARG(uint8_t) id, RESP(bool) accepted) {
+    if (filling) {
+        if (!write || addr != 16 || mask != 255 || data != drained+1) std::exit(9);
+        accepted = allow_writes;
+        if (allow_writes) ++drained;
+        return;
+    }
     if (write) {
         if (stores >= 2 || addr != 0 || mask != (stores ? 8 : 12) ||
             data != (stores ? 0xbb000000ULL : 0xaaaa0000ULL)) std::exit(1);
@@ -79,5 +87,25 @@ SIMULATION() {
     w.head = w.tail;
     ev = cycle(-1);
     if (!ev.drained || stats().merged != 1) std::exit(8);
-    std::printf("PASS LSU rollover across UINT64_MAX\n");
+    // Fill the committed queue under backpressure. On release the head
+    // drains and the fifth store commits on the very same edge.
+    filling = true;
+    w = OooMemoryWindow{};
+    w.tail = 5;
+    for (unsigned i = 0; i < 5; ++i) {
+        auto &op = w.ops[i];
+        op.address_ready = op.data_ready = op.store = true;
+        op.address = 16;
+        op.width = 8;
+        op.data = i + 1;
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        if (!cycle(-1).stored) std::exit(10);
+    if (cycle(-1).stored || w.head != 4) std::exit(11);
+    allow_writes = true;
+    if (!cycle(-1).stored || drained != 1 || w.head != 5) std::exit(12);
+    for (unsigned i = 0; i < 4; ++i)
+        if (cycle(-1).drained) std::exit(13);
+    if (!cycle(-1).drained || drained != 5) std::exit(14);
+    std::printf("PASS LSU rollover, forwarding and full queue drain/refill\n");
 }

@@ -7,6 +7,9 @@
 #include "OooRename.vul"
 
 INTERFACE() {
+    PARAMETER(COHERENT, 0);
+    PARAMETER(HART_ID, 0);
+    REQUEST(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
     PARAMETER(RAM_BYTES, 131072);
     PARAMETER(IO_BASE, 268435456);
     REQUEST(interrupts, RESP(uint64_t) pending);
@@ -122,7 +125,7 @@ inline void record_issue(OooEntry &e, const OooLaneResult &result) {
 
 REGISTER(rob, Window);
 REGISTER(stats, Counters);
-REGISTER(csrs, CoreCsrs) { csrs.mode = 3; csrs.status = 0x2000; }
+REGISTER(csrs, CoreCsrs) { csrs.hartid = HART_ID; csrs.mode = 3; csrs.status = 0x2000; }
 
 CHILD_INSTANCE(OooRename, rename);
 USE_CHILD_SERVICE(rename, step, rename_step,
@@ -132,7 +135,8 @@ USE_CHILD_SERVICE(rename, step, rename_step,
 USE_CHILD_QUERY(rename, registers, integer_regs, CoreRegisterFile);
 USE_CHILD_QUERY(rename, float_registers, float_regs, CoreFloatRegisterFile);
 
-CHILD_INSTANCE(OooMemory, memory, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CHILD_INSTANCE(OooMemory, memory, PARAM(COHERENT)=COHERENT, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(memory, l1d, l1d);
 CONNECT_CR_R(memory, dpte, dpte);
 CONNECT_CR_R(memory, dmem, dmem);
 CONNECT_CR_R(memory, dmem_response, dmem_response);
@@ -194,13 +198,17 @@ SERVICE(step, ARG(CoreStatus) current, ARG(bool) queued, ARG(OooPacket) pending,
     OooEntry head = w.slots[first];
     bool has_head = w.head != w.tail;
     uint8_t irq = interrupt_code(p, pins);
-    if (has_head && head.sent && (core_atomic_op(head.op.dec) || head.address >= RAM_BYTES)) irq = 0;
+    if (has_head && head.sent && (COHERENT || core_atomic_op(head.op.dec) || head.address >= RAM_BYTES)) irq = 0;
     CoreTranslate data = core_translation(p, false);
     OooMemoryEvents events{};
     CorePhysical physical{};
     uint32_t index = 0;
     // Child ports are packed field by field. Build each view once before
     // crossing the module boundary so RTL elaboration shares the scan.
+    // In the cluster, the device window has no AMO or LR/SC support.
+    if (COHERENT && has_head && head.issued && !head.translate && !head.fault &&
+        core_atomic_op(head.op.dec) && head.address >= RAM_BYTES)
+        w.slots[first].fault = (head.op.dec.inst >> 27) == 2 ? TRAP_L_ACCESS : TRAP_S_ACCESS;
     OooMemoryWindow mem = memory_view(w, irq);
     memory_step(mem, data, events, index, physical);
     if (events.started) w.slots[ooo_slot(events.start_ticket)].sent = true;

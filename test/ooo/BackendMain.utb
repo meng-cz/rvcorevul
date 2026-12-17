@@ -13,6 +13,7 @@ GLOBAL() {
     uint8_t load_id = 0;
     bool reply = false;
 }
+SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) { std::abort(); }
 SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) { std::exit(3); }
 SERVICE(interrupts, RESP(uint64_t) pending) { pending = 0; }
 SERVICE(dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) data,

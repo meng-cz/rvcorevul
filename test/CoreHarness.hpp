@@ -55,6 +55,8 @@ class Harness {
 public:
     CoreMarkHarness coremark;
 
+    uint64_t ticks() const { return cycle; }
+
     bool setup() {
         const char *image = std::getenv("OOO_IMAGE");
         benchmark = !image;

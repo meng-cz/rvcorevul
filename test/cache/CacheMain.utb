@@ -1,0 +1,157 @@
+#include <defhelper.hpp>
+#include <run.hpp>
+#include "../../src/header.uh"
+
+TOP("../../src/cache/CoherentCache.vul");
+PROJECT("../../src");
+REQUEST(l1i, dims=[2], ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
+REQUEST(l1d, dims=[2], ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
+GLOBAL() {
+    CacheLine ram[128]{};
+    unsigned reads = 0, writes = 0, devices = 0;
+}
+SERVICE(backing_read, ARG(uint64_t) base, RESP(CacheLine) data) {
+    if ((base & 63) || base >= 8192) std::abort();
+    data = ram[base / 64];
+    ++reads;
+}
+SERVICE(backing_write, ARG(uint64_t) base, ARG(CacheLine) data) {
+    if ((base & 63) || base >= 8192) std::abort();
+    ram[base / 64] = data;
+    ++writes;
+}
+SERVICE(device, ARG(CacheAccess) op, RESP(uint64_t) value) {
+    if (op.addr != 0x10000000 || op.atomic) std::abort();
+    value = ++devices;
+}
+QUERY(stats, CoherenceStats);
+
+SIMULATION() {
+    auto check = [](bool ok, const char *what) {
+        if (!ok) { std::fprintf(stderr, "FAIL cache %s\n", what); std::exit(1); }
+    };
+    sim_reset();
+    auto access = [&](unsigned hart, uint64_t addr, unsigned size = 8, int kind = -1, uint64_t src = 0) {
+        CacheAccess op{addr, src, uint8_t(size), kind == -2, kind >= 0, uint8_t(kind)};
+        uint64_t value = 0;
+        bool done = false;
+        for (int i = 0; !done && i < 8; ++i) {
+            if (hart) l1d<1>(op, done, value);
+            else l1d<0>(op, done, value);
+            sim_nextcycle();
+        }
+        check(done, "D response timeout");
+        return value;
+    };
+    auto fetch = [&](unsigned hart, uint64_t addr) {
+        bool done = false;
+        uint64_t bytes = 0;
+        for (int i = 0; !done && i < 8; ++i) {
+            if (hart) l1i<1>(addr, done, bytes);
+            else l1i<0>(addr, done, bytes);
+            sim_nextcycle();
+        }
+        check(done, "I refill timeout");
+        return bytes;
+    };
+
+    access(0, 0, 8, -2, 0x1122334455667788ULL);
+    check(fetch(0, 0) == 0x1122334455667788ULL && fetch(1, 6) == 0x1122, "I sharing");
+    check(access(1, 0) == 0x1122334455667788ULL && reads == 1, "L2 sharing");
+    access(1, 3, 1, -2, 0xaa);
+    access(0, 6, 2, -2, 0xbbcc);
+    check(fetch(0, 0) == 0xbbcc3344aa667788ULL && fetch(1, 0) == fetch(0, 0) &&
+          access(1, 0) == 0xbbcc3344aa667788ULL && stats().invalidations >= 4,
+          "I and D invalidation, byte lanes");
+    // A remote L2 conflict can evict the line while a clean L1 copy remains.
+    access(1, 2048, 8, -2, 42);
+    unsigned before = reads;
+    access(0, 1, 1, -2, 0x11);
+    check(before == reads && access(1, 2048) == 42 && access(1, 0) == 0xbbcc3344aa661188ULL,
+          "non-inclusive replacement");
+    check(access(1, 0x10000000) == 1 && access(0, 0x10000000) == 2 && devices == 2, "uncached I/O");
+
+    // LR is independent of cache eviction. A remote store of the same value
+    // still invalidates it. Every SC consumes the reservation on its hart.
+    access(0, 8, 8, 2);
+    access(1, 8, 8, -2, 0);
+    before = writes;
+    check(access(0, 8, 8, 3, 5) == 1 && writes == before, "SC after remote store");
+    access(0, 8, 8, 2);
+    access(0, 2056);
+    access(1, 16, 8, -2, 77);
+    check(access(0, 8, 8, 3, 5) == 0 && access(0, 8, 8, 3, 6) == 1 && access(1, 8) == 5,
+          "LR survives conflicts and non-overlap, SC consumed");
+    access(0, 12, 4, 2);
+    access(1, 12, 4, 2);
+    check(access(1, 12, 4, 3, 9) == 0 && access(0, 12, 4, 3, 7) == 1 &&
+          access(1, 8) == 0x900000005ULL, "two reservations, one winning SC.W");
+    access(0, 8, 8, 2);
+    check(access(0, 16, 8, 3) && access(0, 8, 8, 3), "failed SC consumes LR");
+    access(0, 8, 8, 2);
+    access(1, 8, 8, 0, 1);
+    check(access(0, 8, 8, 3) == 1, "AMO invalidates LR");
+
+    for (unsigned width : {4U, 8U}) {
+        uint64_t mask = width == 4 ? 0xffffffffULL : ~0ULL;
+        for (int kind : {0, 1, 4, 8, 12, 16, 20, 24, 28}) {
+            uint64_t a = mask - 6, b = 11;
+            uint64_t want = kind == 0 ? a+b : kind == 1 ? b : kind == 4 ? a^b :
+                            kind == 8 ? a|b : kind == 12 ? a&b : kind == 16 || kind == 28 ? a : b;
+            access(0, 24, 8, -2, width == 4 ? (a<<32) | 99 : a);
+            check(access(1, 32-width, width, kind, b) == a &&
+                  access(0, 24) == (width == 4 ? (want<<32) | 99 : want), "AMO old/new and mask");
+        }
+    }
+    // Four simultaneous requests, with continued pressure from both writers.
+    for (unsigned i = 0; i < 64; ++i) {
+        bool ia = false, ib = false, da = false, db = false;
+        CacheAccess inc{64, 1, 8, false, true, 0};
+        uint64_t a = 0, b = 0, bytes = 0;
+        for (unsigned n = 0; n < 8 && !(ia && ib && da && db); ++n) {
+            if (!ia) l1i<0>(128 + (i%2)*512, ia, bytes);
+            if (!ib) l1i<1>(192 + (i%2)*512, ib, bytes);
+            if (!da) l1d<0>(inc, da, a);
+            if (!db) l1d<1>(inc, db, b);
+            sim_nextcycle();
+        }
+        check(ia && ib && da && db && a != b && a/2 == i && b/2 == i, "fair arbitration, no lost AMOs");
+    }
+    auto s = stats();
+    check(access(1, 64) == 128 && writes == s.writes && s.amo == 147 && s.l2_hits &&
+          s.l2_misses == reads && s.replacements && s.contention && s.d_hits, "accounting");
+
+    // A separate byte array models the untouched upper 4 KiB. Warm both
+    // peer caches before each write, then compare the whole affected word
+    // and a halfword-aligned fetch, including fetches near the line end.
+    uint8_t ref[4096]{};
+    auto read_ref = [&](unsigned pos, unsigned size) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < size && (pos & 63) + i < 64; ++i)
+            v |= uint64_t(ref[pos+i]) << (i*8);
+        return v;
+    };
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    for (unsigned trial = 0; trial < 4096; ++trial) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        unsigned h = seed & 1, size = 1U << ((seed >> 1) & 3);
+        unsigned pos = ((seed >> 3) & 4095) & ~(size-1);
+        unsigned word = pos & ~7U, pc = pos & ~1U;
+        uint64_t v = seed >> 16 | seed << 48;
+        check(access(h^1, 4096+word) == read_ref(word, 8) &&
+              fetch(h^1, 4096+pc) == read_ref(pc, 8), "random pre-write");
+        if (size >= 4 && (seed & 0x8000)) {
+            uint64_t old = read_ref(pos, size);
+            check(access(h, 4096+pos, size, 0, v) == old, "random AMOADD");
+            v += old;
+        } else access(h, 4096+pos, size, -2, v);
+        for (unsigned i = 0; i < size; ++i) ref[pos+i] = uint8_t(v >> (8*i));
+        check(access(h^1, 4096+word) == read_ref(word, 8) &&
+              fetch(h^1, 4096+pc) == read_ref(pc, 8), "random post-write");
+    }
+    for (unsigned i = 0; i < 4096; i += 8)
+        check((ram[64+i/64] >> (8*(i%64))).to<uint64_t>() == read_ref(i, 8), "backing RAM");
+    std::printf("PASS coherent L1I/L1D, L2 conflicts, snoops, LR/SC, 18 AMOs, four-port contention, 4096 random updates\n");
+}

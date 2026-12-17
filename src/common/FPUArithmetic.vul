@@ -7,12 +7,9 @@
 // Standalone arithmetic pipeline of the RV64FD unit: FADD/FSUB, FMUL and the
 // fused FMADD/FMSUB/FNMADD/FNMSUB family.
 //
-// This mirror of FPUArithmetic.sv keeps the same pipeline shape: one in-flight
-// request (arith_in handshake) and a stored response (arith_out handshake) that
-// is presented in the cycle its producing state is entered and held until it is
-// consumed. The external handshake and state sequence follow the reference.
-// Internal exponent work is spread across the existing scale preparation
-// stages. Operand unpacking and normalization/rounding/encoding stay in FPU.
+// Accept one request at a time and hold the result until arith_out.
+// FMUL and FMA share a full-precision significand pipeline. Alignment,
+// normalization and rounding never see an intermediate rounded product.
 INTERFACE() {
     SERVICE(arith_in, handshake=true, ARG(FpuArithRequest) request);
     SERVICE(arith_out, handshake=true, RESP(FpuArithResult) result);
@@ -23,8 +20,7 @@ ENUM(FpuArithState) {
     FPUA_ADD_PREP = 2, FPUA_ADD_SCALE = 3, FPUA_ADD_ALIGN = 4, FPUA_ADD_SHIFT = 5,
     FPUA_ADD_CMP = 6, FPUA_ADD_SUM0 = 7, FPUA_ADD_SUM1 = 8, FPUA_ADD_SUM2 = 9,
     FPUA_ADD_SUM3 = 10, FPUA_ADD_SUM4 = 11, FPUA_ADD_SUM5 = 12,
-    FPUA_MUL_PRODUCT = 13, FPUA_MUL_TERM = 14, FPUA_MUL_SHIFT = 15,
-    FPUA_MUL_ACC_LO = 16, FPUA_MUL_ACC_HI = 17, FPUA_MUL_DONE = 18,
+    FPUA_MUL_PRODUCT = 13, FPUA_MUL_WAIT = 14, FPUA_MUL_DONE = 18,
     FPUA_FMA_PRODUCT = 19, FPUA_FMA_SPECIAL = 20, FPUA_FMA_SCALE0 = 21,
     FPUA_FMA_SCALE1 = 22, FPUA_FMA_ALIGN_P = 23, FPUA_FMA_ALIGN_C = 24,
     FPUA_FMA_CMP = 25, FPUA_FMA_SUM0 = 26, FPUA_FMA_SUM1 = 27,
@@ -37,28 +33,6 @@ static inline bool fpuarith_state_is(FpuArithState current, FpuArithState expect
     return static_cast<uint32_t>(current) == static_cast<uint32_t>(expected);
 }
 
-inline uint16_t fpuarith_sig_chunk(uint64_t significand, Int<2> index) {
-    if (index == 0U) return significand & 0xffffULL;
-    if (index == 1U) return (significand >> 16U) & 0xffffULL;
-    if (index == 2U) return (significand >> 32U) & 0xffffULL;
-    return (significand >> 48U) & 0x1fULL;
-}
-
-// ---------------------------------------------------------------------------
-// Special-class detection.
-//
-// FPUArithmetic.sv keeps add_special_q_comb / mul_special_q_comb /
-// fma_special_q_comb as always_comb signals that feed both the response mux and
-// the state machine.  Wires are not observable across the tick/service boundary
-// in VulCPP, so the same combinational function is inlined at each use site
-// instead: it is evaluated from the operand registers in the cycle the
-// producing state is entered, exactly like the reference combinational block,
-// and structural hashing folds the identical cones back into one.
-//
-// The three predicates are `static` so that they are also callable from the
-// module's read-only QUERY (used by the verification harness to observe
-// resp_valid without duplicating the condition).
-// ---------------------------------------------------------------------------
 static inline bool fpuarith_add_is_special(const FpuUnpacked &a, const FpuUnpacked &b,
                                     bool b_sign) {
     if (a.nan || b.nan) return true;
@@ -223,13 +197,13 @@ REGISTER(add_eq_sign_q, bool);
 REGISTER(add_sign_a_q, bool);
 REGISTER(add_sign_b_q, bool);
 
+PIPELINE(significand_product, latency=3,
+    IREG(sig_a, Int<53>), IREG(sig_b, Int<53>), IVALID(sig_issue),
+    OREG(sig_product, Int<106>), OVALID(sig_ready)) {
+    sig_product = sig_a * sig_b;
+}
+// Capture the valid pulse independently of downstream backpressure.
 REGISTER(mul_accum, Int<106>);
-REGISTER(mul_carry_q, bool);
-REGISTER(mul_term_q, uint32_t);
-REGISTER(mul_term_shifted_q, Int<106>);
-REGISTER(mul_term_hi_q, Int<53>);
-REGISTER(mul_a_index, Int<2>);
-REGISTER(mul_b_index, Int<2>);
 REGISTER(mul_fma, bool);
 
 REGISTER(fma_product_value, Int<106>);
@@ -370,21 +344,7 @@ SERVICE(arith_out,
 }
 
 TICK_IMPL() {
-    // The per-cycle behaviour is one explicit `if / else if / ... / else` chain
-    // over the pipeline state, one arm per state and in the order of the
-    // reference case statement: IDLE, ADD_PREP..ADD_SUM5, MUL_PRODUCT..MUL_DONE,
-    // FMA_PRODUCT..FMA_SUM5, with the reference `default` arm as the final
-    // `else`.  The arms are mutually exclusive by construction, which is what a
-    // backend needs in order to collapse the chain into a parallel state mux -
-    // the same shape the reference case statement presents.
-    //
-    // Each arm carries the combinational logic of that stage (the operands it
-    // reads, the adder segment or shifter it owns) together with the register
-    // updates the stage performs, so no datapath is evaluated in a cycle that
-    // does not use it.
-    //
-    // The operand-select decode is common to every SUM arm, so it is hoisted
-    // above the chain and evaluated once instead of five times per ladder.
+    bool launch = false;
     bool add_op_add = add_sum_sel_q.get() == 0U;
     bool add_op_ab = add_sum_sel_q.get() == 1U;
     bool fma_op_add = fma_sum_sel_q == 0U;
@@ -527,92 +487,26 @@ TICK_IMPL() {
     }
 
     else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_PRODUCT)) {
+        launch = !fpuarith_mul_is_special(a_q.get(), b_q.get());
         mul_fma.setnext(false);
-        mul_accum.setnext(Int<106>(0));
-        mul_a_index.setnext(0U);
-        mul_b_index.setnext(0U);
-        if (!fpuarith_mul_is_special(a_q.get(), b_q.get())) state.setnext<1>(FpuArithState::FPUA_MUL_TERM);
     }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_TERM)) {
-        // One 16x16 partial product per cycle, as in the reference.
-        Int<16> a_chunk = fpuarith_sig_chunk(a_q.get().significand.to<uint64_t>(), mul_a_index.get());
-        Int<16> b_chunk = fpuarith_sig_chunk(b_q.get().significand.to<uint64_t>(), mul_b_index.get());
-        Int<32> term = a_chunk * b_chunk;
-        mul_term_q.setnext(term.to<uint32_t>());
-        state.setnext<1>(FpuArithState::FPUA_MUL_SHIFT);
+    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_FMA_PRODUCT)) {
+        bool product_sign = (a_q.get().sign != b_q.get().sign) != neg_product_q;
+        bool c_sign = c_q.get().sign != neg_c_q;
+        launch = !fpuarith_fma_is_special(a_q.get(), b_q.get(), c_q.get(), product_sign, c_sign);
+        mul_fma.setnext(true);
     }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_SHIFT)) {
-        // .get() is required: Int<N>(<register>) cannot use the integral
-        // constructor, so it silently falls back to Int(bool) and turns every
-        // non-zero index into 1.
-        Int<3> mulaindex = Int<3>(mul_a_index.get());
-        Int<3> mulbindex = Int<3>(mul_b_index.get());
-        Int<32> mulindex = Int<32>(mulaindex + mulbindex);
-        Int<32> mul_shift = mulindex << 4U;
-        Int<128> mul_term_shifted = Int<128>(mul_term_q.get()) << mul_shift;
-        mul_term_shifted_q.setnext(mul_term_shifted.at<105, 0>());
-        mul_term_hi_q.setnext(mul_term_shifted.at<105, 53>());
-        state.setnext<1>(FpuArithState::FPUA_MUL_ACC_LO);
-    }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_ACC_LO)) {
-        // True carry out of the low 53-bit half; the upper half adds it next.
-        Int<54> mul_low_sum = AddCarry<53>(
-            mul_accum.get().at<52, 0>(),
-            mul_term_shifted_q.get().at<52, 0>()
-        );
-        Int<106> next = mul_accum.get();
-        next.at<52, 0>() = mul_low_sum.at<52, 0>();
-        mul_accum.setnext(next);
-        mul_carry_q.setnext(static_cast<bool>(mul_low_sum.at<53>()));
-        state.setnext<1>(FpuArithState::FPUA_MUL_ACC_HI);
-    }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_ACC_HI)) {
-        Int<106> next = mul_accum.get();
-
-        Int<53> accum_hi = next.at<105, 53>();
-        Int<53> term_hi = mul_term_hi_q.get();
-        Int<53> sum_hi = AddCarry<53>(
-            accum_hi,
-            term_hi,
-            mul_carry_q.get()
-        );
-        next.at<105, 53>() = sum_hi;
-
-        mul_accum.setnext(next);
-
-        if (mul_a_index.get() == 3U && mul_b_index.get() == 3U) {
+    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_WAIT)) {
+        if (sig_ready.get()) {
+            mul_accum.setnext(sig_product.get());
             state.setnext<1>(FpuArithState::FPUA_MUL_DONE);
-        } else if (mul_b_index.get() != 3U) {
-            mul_b_index.setnext(mul_b_index.get() + Int<2>(1));
-            state.setnext<1>(FpuArithState::FPUA_MUL_TERM);
-        } else {
-            mul_b_index.setnext(0U);
-            mul_a_index.setnext(mul_a_index.get() + Int<2>(1));
-            state.setnext<1>(FpuArithState::FPUA_MUL_TERM);
         }
     }
-
     else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_MUL_DONE)) {
         if (mul_fma) {
             fma_product_value.setnext(mul_accum.get());
             state.setnext<1>(FpuArithState::FPUA_FMA_SPECIAL);
         }
-    }
-
-    else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_FMA_PRODUCT)) {
-        mul_fma.setnext(true);
-        mul_accum.setnext(Int<106>(0));
-        mul_a_index.setnext(0U);
-        mul_b_index.setnext(0U);
-        bool fma_product_sign = (a_q.get().sign != b_q.get().sign) != neg_product_q;
-        bool fma_c_sign = c_q.get().sign != neg_c_q;
-        if (!fpuarith_fma_is_special(a_q.get(), b_q.get(), c_q.get(),
-                                     fma_product_sign, fma_c_sign))
-            state.setnext<1>(FpuArithState::FPUA_MUL_TERM);
     }
 
     else if (fpuarith_state_is(state.get(), FpuArithState::FPUA_FMA_SPECIAL)) {
@@ -748,4 +642,10 @@ TICK_IMPL() {
         state.setnext<1>(FpuArithState::FPUA_IDLE);
     }
 
+    sig_issue.setnext(launch);
+    if (launch) {
+        sig_a.setnext(Int<53>(a_q.get().significand));
+        sig_b.setnext(Int<53>(b_q.get().significand));
+        state.setnext<1>(FpuArithState::FPUA_MUL_WAIT);
+    }
 }

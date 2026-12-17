@@ -278,3 +278,52 @@ $(IN_VERILATED): $(wildcard src/inorder/*.vul src/common/*.vul) src/header.uh \
 
 $(IN_RTL_TESTS): test-rtl-inorder-%: $(IN_VERILATED)
 	$(PYTHON) test/inorder/regress.py $(IN_VERILATED) "$(OOO_CROSS)" $*
+
+# The RTL driver resolves test port dimensions from global constants only.
+# Stage literal port widths matching the elaborated hart count.
+COH_CONFIGS := inorder-1 inorder-2 ooo-1 ooo-2
+COH_TESTS := $(addprefix test-cluster-,$(COH_CONFIGS))
+COH_STRESS := test-cluster-inorder-4 test-cluster-ooo-4
+COH_RTL_TESTS := $(addprefix test-rtl-cluster-,$(COH_CONFIGS))
+COH_RTL_STRESS := $(subst test-cluster-,test-rtl-cluster-,$(COH_STRESS))
+.PHONY: test-rtl-coherence-4 $(COH_RTL_STRESS)
+test-rtl-coherence-4: $(COH_RTL_STRESS)
+.PHONY: test-coherence-4 $(COH_STRESS) test-coherence test-coherence-unit test-rtl-coherence test-rtl-coherence-unit $(COH_TESTS) $(COH_RTL_TESTS)
+test-coherence-4: $(COH_STRESS)
+test-coherence: test-coherence-unit $(COH_TESTS)
+test-rtl-coherence: test-rtl-coherence-unit $(COH_RTL_TESTS)
+
+test-coherence-unit: private UTB := test/cache/CacheMain.utb
+test-coherence-unit: private SIM_DIR := build/sim/coherence
+test-coherence-unit:
+	$(compile-sim)
+	"$(SIM_DIR)/test"
+
+test-rtl-coherence-unit:
+	"$(VULTOOLS)/vulrtlgen" -m test/cache/CacheMain.utb -l "$(VULTOOLS)/vullib" -o build/rtl-coherence -j "$(RTL_JOBS)" -f
+	MAKEFLAGS= bash build/rtl-coherence/run.sh
+
+COH_TOP = $(if $(filter inorder-%,$*),InOrderCluster,OooCluster)
+COH_N = $(lastword $(subst -, ,$*))
+COH_DIR = build/cluster/$*
+COH_MAIN = $(COH_DIR)/$(if $(filter test-rtl-%,$@),RTL,Sim)Main.utb
+define cluster-main
+	mkdir -p "$(COH_DIR)"
+	sed -e 's/PARAMETER(HARTS, 2)/PARAMETER(HARTS, $(COH_N))/' -e 's/dims=\[2\]/dims=[$(COH_N)]/g' test/cache/ClusterMain.utb > "$(COH_MAIN)"
+endef
+
+$(COH_TESTS) $(COH_STRESS): test-cluster-%:
+	$(cluster-main)
+	"$(VULTOOLS)/vulsimgen" -m "$(COH_MAIN)" -t "src/cache/$(COH_TOP).vul" -p src -l "$(VULTOOLS)/vullib" -o "$(COH_DIR)/sim" -f
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -include chrono -I"$(COH_DIR)/sim" "$(COH_DIR)/sim/main.cpp" $(LDFLAGS) $(LDLIBS) -o "$(COH_DIR)/sim/test"
+	$(PYTHON) test/cache/regress.py "$(COH_DIR)/sim/test" "$(OOO_CROSS)" $(COH_N)
+
+$(COH_RTL_TESTS) $(COH_RTL_STRESS): test-rtl-cluster-%:
+	$(cluster-main)
+	"$(VULTOOLS)/vulrtlgen" -m "$(COH_MAIN)" -t "src/cache/$(COH_TOP).vul" -p src -l "$(VULTOOLS)/vullib" -o "$(COH_DIR)/rtl" -j "$(RTL_JOBS)" -f
+	cd "$(COH_DIR)/rtl" && MAKEFLAGS= $(VERILATOR) --cc --exe --build -j "$(RTL_JOBS)" --top-module $(COH_TOP)_sim_top \
+		--output-split 16000 --output-split-cfuncs 300 -CFLAGS "-std=c++20 -O2 -include chrono" \
+		$$(find . -name '*.sv' -not -path './obj_dir/*' | sort) ./VulTestMain.cpp
+	$(PYTHON) test/cache/regress.py "$(COH_DIR)/rtl/obj_dir/V$(COH_TOP)_sim_top" "$(OOO_CROSS)" $(COH_N)
+
+include test/bench/bench.mk

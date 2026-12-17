@@ -7,6 +7,10 @@
 PROJECT("..");
 
 INTERFACE() {
+    PARAMETER(COHERENT, 0);
+    PARAMETER(HART_ID, 0);
+    REQUEST(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
+    REQUEST(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
     PARAMETER(RESET_PC, 0);
     PARAMETER(RAM_BYTES, 131072);
     PARAMETER(BTB_WAYS, 2);
@@ -38,8 +42,9 @@ INTERFACE() {
 REGISTER(state, CoreStatus) { state.next_fetch_pc = RESET_PC; }
 QUEUE(frontend, OooPacket, 4);
 
-CHILD_INSTANCE(OooFetch, fetch, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE,
+CHILD_INSTANCE(OooFetch, fetch, PARAM(COHERENT)=COHERENT, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE,
                PARAM(BTB_WAYS)=BTB_WAYS, PARAM(ENABLE_RAS)=ENABLE_RAS, PARAM(ENABLE_TAGE)=ENABLE_TAGE);
+CONNECT_CR_R(fetch, l1i, l1i);
 CONNECT_CR_R(fetch, ipte, ipte);
 CONNECT_CR_R(fetch, ifetch, ifetch);
 USE_CHILD_SERVICE(fetch, step, fetch_step,
@@ -47,7 +52,9 @@ USE_CHILD_SERVICE(fetch, step, fetch_step,
     RESP(bool) valid, RESP(OooPacket) packet_out, RESP(uint64_t) next_pc);
 USE_CHILD_QUERY(fetch, stats, prediction_counters, OooPredictionStats);
 
-CHILD_INSTANCE(OooBackend, backend, PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CHILD_INSTANCE(OooBackend, backend, PARAM(HART_ID)=HART_ID, PARAM(COHERENT)=COHERENT,
+                PARAM(RAM_BYTES)=RAM_BYTES, PARAM(IO_BASE)=IO_BASE);
+CONNECT_CR_R(backend, l1d, l1d);
 CONNECT_CR_R(backend, interrupts, interrupts);
 CONNECT_CR_R(backend, dpte, dpte);
 CONNECT_CR_R(backend, dmem, dmem);

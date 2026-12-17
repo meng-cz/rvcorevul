@@ -6,6 +6,8 @@
 #include "CorePipeline.vul"
 
 INTERFACE() {
+    SERVICE(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
+    SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
     PARAMETER(RESET_PC, 0);
     PARAMETER(RAM_BYTES, 131072);
     REQUEST(interrupts, RESP(uint64_t) pending);
@@ -51,6 +53,12 @@ SERVICE(pipeline_dmem, ARG(uint64_t) addr, ARG(bool) write, ARG(uint64_t) wdata,
     done = dmem(addr, write, wdata, wmask, value);
     rdata = value;
 }
+
+// These standalone wrappers use the original single-hart memory interfaces.
+CONNECT_CR_S(core, l1i, l1i);
+CONNECT_CR_S(core, l1d, l1d);
+SERVICE(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes) { done = false; bytes = 0; }
+SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) { done = false; value = 0; }
 
 CONNECT_CR_R(core, interrupts, interrupts);
 CONNECT_CR_R(core, ipte, ipte);

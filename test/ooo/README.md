@@ -2,7 +2,7 @@
 
 [CoreOOO](../../src/ooo/CoreOOO.vul) 是一个单核 VULC++ 周期模型，支持 [M、S、U 模式和 Sv39、Sv48 分页](privilege.md)。它与[五级核心](../../src/inorder/CorePipeline.vul)共用整数译码、ALU、访存扩展函数和[浮点执行单元](../../src/common/FPU.vul)。两颗核心使用各自的取指、调度、分支预测和提交逻辑。
 
-各级模块的接口、状态归属和同拍更新顺序见[乱序核代码索引](../../src/ooo/index.ai.md)。
+各级模块的接口、状态归属和同拍更新顺序见[乱序核代码索引](../../index.ai.md#双发射乱序核)。
 
 ## 逐模块回归
 
@@ -33,7 +33,7 @@ python3 test/ooo/regress.py --backend both -j 3 --system --diff
 | `issue` | [OooIssue](IssueMain.utb) | 序号回绕、屏障、功能单元冲突和空窗口 |
 | `muldiv` | [MDU](MulDivMain.utb) | 乘积高位、除零、溢出、字运算、逐拍有效位与序号、复位 |
 | `execute` | [OooExecute](ExecuteMain.utb) | 双通道结果、地址异常、FS 和舍入模式检查、乘法与浮点回写 |
-| `lsu` | [LSU](LSUMain.utb) | 读 ID 乱序返回、重叠写逐字节转发与序号回绕 |
+| `lsu` | [LSU](LSUMain.utb) | 读 ID 乱序返回、逐字节转发、序号回绕和满队列同拍出入 |
 | `memory` | [OooMemory](MemoryMain.utb) | 访存和页表遍历并发、请求重试、LR 与其他原子操作的权限 |
 | `walker` | [PageWalker](WalkerMain.utb) | Sv39、Sv48 页表端口地址、取消重启、大页、SUM、MXR 和访问故障 |
 | `privilege` | [Privilege](PrivilegeMain.utb) | CSR 读写、委托、中断向量、MRET 和 SRET |
@@ -238,4 +238,4 @@ python3 test/ooo/pipeline.py build/sim/ooo/test riscv64-unknown-elf- --extended
 
 ## 模型边界
 
-核心从 M 模式启动，按[特权模式和虚拟内存](privilege.md)中的约定处理陷阱和地址转换。普通测试在第一次同步异常入口采样，特权测试继续执行处理程序。模型没有缓存和多核一致性协议。对地址尚未就绪的访存采用保守等待，省略访存依赖预测和违例回滚。外部内存接口没有总线错误返回。LR/SC 保留和原子读改写只针对本核的单一内存端口。
+核心从 M 模式启动，按[特权模式和虚拟内存](privilege.md)中的约定处理陷阱和地址转换。普通测试在第一次同步异常入口采样，特权测试继续执行处理程序。此处单核配置使用外部访存端口。多核配置与一致性协议见[集群测试](../cache/README.md)。对地址尚未就绪的访存采用保守等待，省略访存依赖预测和违例回滚。外部内存接口没有总线错误返回。LR/SC 保留和原子读改写只针对本核的单一内存端口。

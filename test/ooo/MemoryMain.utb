@@ -13,6 +13,7 @@ GLOBAL() {
     uint8_t load_id = 0;
     bool reply = false;
 }
+SERVICE(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value) { std::abort(); }
 SERVICE(dpte, ARG(uint64_t) addr, RESP(uint64_t) data) {
     if (addr != 0x1000) std::exit(2);
     ++walks;

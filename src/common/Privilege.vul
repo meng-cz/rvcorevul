@@ -73,7 +73,8 @@ inline void access_csr(const CoreSystemIn &a, CoreSystemOut &out) {
         else if (addr == 0xc01) old = a.time;
         else if (addr == 0xc02) old = a.retired;
         // HPM3..31 have no events and their counter-enable bits are zero.
-    } else if ((addr >= 0xb03 && addr <= 0xb1f) || (addr >= 0x323 && addr <= 0x33f) ||
+    } else if (addr == 0xf14) old = p.hartid;
+    else if ((addr >= 0xb03 && addr <= 0xb1f) || (addr >= 0x323 && addr <= 0x33f) ||
                (addr >= 0xf11 && addr <= 0xf15) || addr == 0x320) old = 0;
     else illegal = true;
 

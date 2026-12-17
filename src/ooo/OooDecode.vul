@@ -2,6 +2,7 @@
 #include "../header.uh"
 
 INTERFACE() {
+    PARAMETER(BOUNDARY, 4096);
     SERVICE(decode, ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
             ARG(uint8_t) fault, RESP(OooPacket) decoded);
 }
@@ -28,7 +29,7 @@ SERVICE(decode, ARG(uint64_t) pc, ARG(uint64_t) bytes, ARG(uint32_t) half,
     packet.first.fetch_fault = fault;
     packet.first.high_half = half != 0;
     packet.pair = !fault && !half && !ooo_control(packet.first.dec) &&
-                  (pc & 4095) + ((bits & 3) == 3 ? 4 : 2) <= 4092;
+                  (pc & (BOUNDARY - 1)) + ((bits & 3) == 3 ? 4 : 2) <= BOUNDARY - 4;
     if (packet.pair) {
         uint32_t shift = (packet.first.fallthrough - packet.first.pc) * 8;
         packet.second = decode_at(packet.first.fallthrough, uint32_t(bytes >> shift));

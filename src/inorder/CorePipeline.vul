@@ -10,6 +10,10 @@
 #include "../common/Privilege.vul"
 
 INTERFACE() {
+    PARAMETER(COHERENT, 0);
+    PARAMETER(HART_ID, 0);
+    REQUEST(l1i, ARG(uint64_t) addr, RESP(bool) done, RESP(uint64_t) bytes);
+    REQUEST(l1d, ARG(CacheAccess) op, RESP(bool) done, RESP(uint64_t) value);
     PARAMETER(RESET_PC, 0);
     PARAMETER(ENABLE_BRANCH_PREDICTOR, 1);
 
@@ -159,7 +163,7 @@ REGISTER(regfile, uint64_t, dims=[32], ports=1);
 
 REGISTER(fp_regfile, uint64_t, dims=[32], ports=1);
 
-REGISTER(csrs, CoreCsrs) { csrs.mode = 3; csrs.status = 0x2000; }
+REGISTER(csrs, CoreCsrs) { csrs.hartid = HART_ID; csrs.mode = 3; csrs.status = 0x2000; }
 REGISTER(clock_time, uint64_t);
 REGISTER(fcsr, uint8_t);
 REGISTER(trap, CoreTrap);
@@ -169,7 +173,9 @@ REGISTER(memory, CoreMemoryState);
 REGISTER(math_wait, bool);
 REGISTER(math_remaining, uint8_t);
 
-REGISTER(if_id, CoreIfIdStage);
+// Two entries let IF overlap the next translation or line fill with
+// a stalled EX or MEM. Interrupts restart from the oldest buffered PC.
+QUEUE(if_id, CoreIfIdStage, 2);
 
 REGISTER(id_ex, CoreIdExStage) {
     id_ex = core_idex_invalid();
@@ -219,7 +225,7 @@ QUERY(status, CoreStatus) {
     s.cycle_count = cycle_count;
     s.instret_count = instret_count;
     s.next_fetch_pc = fetch_pc;
-    s.if_id_valid = if_id.get().valid;
+    s.if_id_valid = if_id.deqvalid();
     s.id_ex_valid = id_ex.get().valid;
     s.ex_mem_valid = ex_mem.get().valid;
     s.mem_wb_valid = mem_wb.get().valid;
@@ -261,7 +267,8 @@ QUERY(branch_stats, BranchPredictorStats) {
 
 TICK_IMPL() {
     // Read the current pipeline slots before scheduling their next values.
-    CoreIfIdStage if_stage = if_id.get();
+    CoreIfIdStage if_stage{};
+    if (if_id.deqvalid()) if_stage = if_id.front();
     CoreIdExStage id_stage = id_ex.get();
     CoreExMemStage ex_stage = ex_mem.get();
     CoreMemWbStage wb_stage = mem_wb.get();
@@ -294,7 +301,20 @@ TICK_IMPL() {
     translate_data(data, phys);
     bool memory_stall = mem_access && !m.pending && !phys.ready;
     uint64_t wb_data = ex_stage.result;
-    if (mem_access && !memory_stall && !phys.fault) {
+    if (COHERENT && data.valid && phys.ready && !phys.fault && ex_stage.atomic && phys.pa >= RAM_BYTES)
+        phys.fault = lr ? TRAP_L_ACCESS : TRAP_S_ACCESS;
+    if (COHERENT && mem_access && !memory_stall && !phys.fault) {
+        if (!m.pending) m.pa = phys.pa;
+        CacheAccess op{m.pa, ex_stage.store_data, ex_stage.mem_width, ex_stage.is_store,
+                       ex_stage.atomic, uint8_t(kind)};
+        uint64_t result = 0;
+        bool done = false;
+        l1d(op, done, result);
+        memory_stall = !done;
+        m.pending = !done;
+        wb_data = core_load_extend(result, ex_stage.mem_width, ex_stage.mem_unsigned);
+        if (ex_stage.is_float_mem && ex_stage.mem_width == 4) wb_data |= 0xffffffff00000000ULL;
+    } else if (mem_access && !memory_stall && !phys.fault) {
         if (!m.pending) m.pa = phys.pa;
         uint32_t lane = m.pa & 7;
         uint32_t shift = lane * 8;
@@ -458,7 +478,8 @@ TICK_IMPL() {
     bool id_slot_free = !(id_stage.valid && !id_consumed);
     bool id_captures = !memory_stall && !branch_redirect && id_slot_free &&
                        if_stage.valid && !load_use_hazard;
-    bool issue_fetch = !memory_stall && !branch_redirect && (id_captures || !if_stage.valid);
+    bool issue_fetch = !branch_redirect && if_id.enqready();
+    if (id_captures) if_id.deqnext();
 
     if (branch_redirect) {
         id_ex.setnext(core_idex_invalid());
@@ -509,16 +530,21 @@ TICK_IMPL() {
     CorePhysical instruction{};
     translate_instruction(code, instruction);
     if (branch_redirect) {
-        if_id.setnext(CoreIfIdStage{});
+        if_id.clrnext();
         fetch_pc.setnext(actual_next_pc);
         split_fetch.setnext(0);
-        flushed.setnext(flushed.get() + uint64_t(if_stage.valid) + uint64_t(redirect && id_stage.valid));
+        flushed.setnext(flushed.get() + uint64_t(if_stage.valid) + uint64_t(!if_id.enqready()) +
+                        uint64_t(redirect && id_stage.valid));
     } else if (issue_fetch) {
         CoreIfIdStage fetched{};
         if (instruction.ready) {
             bool done = false;
             uint32_t word = 0;
-            if (!instruction.fault) iaccess(instruction.pa & ~3ULL, done, word);
+            if (!instruction.fault && COHERENT) {
+                uint64_t bytes = 0;
+                l1i(instruction.pa & ~3ULL, done, bytes);
+                word = uint32_t(bytes);
+            } else if (!instruction.fault) iaccess(instruction.pa & ~3ULL, done, word);
             if (done || instruction.fault) {
                 uint32_t bits = half ? (word << 16) | half : (code.va & 2) ? word >> 16 : word;
                 bool compressed = (bits & 3) != 3;
@@ -540,6 +566,6 @@ TICK_IMPL() {
                 }
             }
         }
-        if_id.setnext(fetched);
+        if (fetched.valid) if_id.enqnext(fetched);
     }
 }
